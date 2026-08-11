@@ -1,0 +1,103 @@
+"""Domain model — entity `Segment` และค่าคงที่เชิงโดเมนของการแบ่ง segment.
+
+ชั้นนี้ไม่รู้จัก S3, HTTP หรือ vision provider — เก็บเฉพาะ "ความรู้ของโดเมน".
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import pandas as pd
+
+# feature ที่สกัดต่อรูป (เกณฑ์การแบ่ง segment §7.2 — 8 สัญญาณ)
+FEATURE_SCHEMA = {
+    "shade_ratio_visible": 0.0,
+    "sky_view_factor_proxy": 0.0,
+    "path_width_class": "narrow|medium|wide",
+    "boundary_type": "enclosed|semi_open|open",
+    "surface_type": "asphalt|concrete|soil|broken|grass|mixed",
+    "drainage": "present|none|unknown",
+    "land_use": "residential|commercial|market|vacant|institutional|mixed",
+    "risk_pattern": "heat_dominant|flood_dominant|mixed|none",
+    "landmark_detected": "intersection|turn|bridge|alley_entrance|bus_stop|canal_edge|none",
+    "obstruction": False,
+    "greenery_level": 0.0,
+}
+
+# landmark ที่ถือเป็น "จุดเปลี่ยนเชิงพื้นที่ชัดเจน" → ตัด segment เสมอ
+HARD_CUT_LANDMARKS = {"intersection", "turn", "bridge", "alley_entrance", "bus_stop", "canal_edge"}
+
+# สัญญาณ categorical — เปลี่ยนพร้อมกันหลายอันแปลว่าบริบทเปลี่ยนชัด
+CATEGORICAL_SIGNALS = ("path_width_class", "boundary_type", "surface_type", "drainage", "land_use", "risk_pattern")
+
+
+@dataclass
+class Segment:
+    """ช่วงเส้นทางหนึ่งช่วง = รูปต่อเนื่องกันที่บริบทใกล้เคียงกัน."""
+
+    index: int
+    rows: list[dict] = field(default_factory=list)
+    start_reason: str = "survey start"
+    end_reason: str = ""
+
+    @property
+    def filenames(self) -> list[str]:
+        return [r["filename"] for r in self.rows]
+
+    @property
+    def length_m(self) -> float:
+        if not self.rows:
+            return 0.0
+        return round(self.rows[-1]["cum_distance_m"] - self.rows[0]["cum_distance_m"], 1)
+
+    def avg(self, key: str) -> float | None:
+        vals = [r[key] for r in self.rows if pd.notna(r.get(key))]
+        return round(sum(vals) / len(vals), 3) if vals else None
+
+    def mode(self, key: str) -> str | None:
+        vals = [r[key] for r in self.rows if r.get(key)]
+        return max(set(vals), key=vals.count) if vals else None
+
+    def name(self) -> str:
+        """ตั้งชื่อ segment อัตโนมัติจากลักษณะเด่น."""
+        for r in self.rows:  # landmark ชนะก่อน
+            lm = r.get("landmark_detected")
+            if lm and lm != "none":
+                return f"segment_{self.index:02d}_{lm}"
+        if not any(pd.notna(r.get("shade_ratio_visible")) for r in self.rows):
+            # ไม่มี features จาก vision เลย (โหมดปิด AI) — แบ่งตามระยะทางอย่างเดียว
+            return f"segment_{self.index:02d}_by_distance"
+        shade = self.avg("shade_ratio_visible") or 0
+        sky = self.avg("sky_view_factor_proxy") or 0
+        if self.mode("risk_pattern") == "flood_dominant":
+            tag = "flood_prone"
+        elif shade > 0.6:
+            tag = "shaded_treeline"
+        elif sky > 0.7:
+            tag = "open_exposed"
+        elif self.mode("land_use") == "market":
+            tag = "market"
+        elif self.mode("path_width_class") == "narrow":
+            tag = "narrow_alley"
+        else:
+            tag = self.mode("surface_type") or "mixed"
+        return f"segment_{self.index:02d}_{tag}"
+
+    def to_dict(self) -> dict:
+        """สรุป segment เป็น dict สำหรับ API/JSON."""
+        return {
+            "name": self.name(),
+            "index": self.index,
+            "n_images": len(self.rows),
+            "length_m": self.length_m,
+            "first_image": self.filenames[0] if self.rows else None,
+            "last_image": self.filenames[-1] if self.rows else None,
+            "start_reason": self.start_reason,
+            "end_reason": self.end_reason,
+            "avg": {
+                "shade_ratio_visible": self.avg("shade_ratio_visible"),
+                "sky_view_factor_proxy": self.avg("sky_view_factor_proxy"),
+                "greenery_level": self.avg("greenery_level"),
+            },
+            "mode": {k: self.mode(k) for k in CATEGORICAL_SIGNALS},
+        }

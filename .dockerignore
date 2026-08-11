@@ -1,0 +1,10 @@
+.venv/
+.cache/
+__pycache__/
+*.pyc
+.git/
+.env
+.env.ports
+uv.lock.bak
+web/
+.claude/

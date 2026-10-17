@@ -1,5 +1,5 @@
-"""App factory — ประกอบ FastAPI + รวม router. เป็น REST API ล้วน — หน้าเว็บ (frontend)
-แยกไปเป็น Next.js ใน web/ แล้ว เสิร์ฟกันคนละ origin/port จึงต้องเปิด CORS ให้เรียกข้าม origin ได้."""
+"""App factory — ประกอบ FastAPI + รวม router. เป็น REST API ล้วน — เปิด CORS ให้ client
+ที่อยู่คนละ origin เรียกได้ (ตั้ง origin ผ่าน CORS_ORIGINS)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from .routes import router
 
 # origin ที่อนุญาตให้เรียก API ข้าม origin ได้ — ตั้งเพิ่มผ่าน .env ได้ (คั่นด้วย comma)
-# ค่าเริ่มต้นครอบคลุม Next.js dev server (localhost:3000)
+# ค่าเริ่มต้นครอบคลุม dev server ฝั่ง client ที่ localhost:3000
 _DEFAULT_ORIGINS = "http://localhost:3000,http://127.0.0.1:3000"
 _CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", _DEFAULT_ORIGINS).split(",") if o.strip()]
 
@@ -19,7 +19,7 @@ _CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", _DEFAULT_ORIGINS).
 def create_app() -> FastAPI:
     app = FastAPI(
         title="Heat Survey Segmentation API",
-        description="แบ่ง segment อัตโนมัติจากรูปสำรวจ heat exposure บน S3 (Gemini vision + rule-based)",
+        description="แบ่ง segment อัตโนมัติจากรูปสำรวจ heat exposure (Gemini vision + rule-based)",
         version="0.1.0",
     )
     app.add_middleware(

@@ -5,6 +5,7 @@ from .domain import (
     FEATURE_SCHEMA,
     HARD_CUT_LANDMARKS,
     Segment,
+    SegmentParams,
 )
 
-__all__ = ["Segment", "FEATURE_SCHEMA", "HARD_CUT_LANDMARKS", "CATEGORICAL_SIGNALS"]
+__all__ = ["Segment", "SegmentParams", "FEATURE_SCHEMA", "HARD_CUT_LANDMARKS", "CATEGORICAL_SIGNALS"]

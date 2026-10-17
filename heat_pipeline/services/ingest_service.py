@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
-import io
 import json
 import math
 import re
 from datetime import datetime
+from pathlib import Path
 
 import pandas as pd
 from PIL import ExifTags, Image
+
+from ..config import CONFIG
+from ..repositories import s3_repo, store
 
 _EXIF_TAGS = {v: k for k, v in ExifTags.TAGS.items()}
 _GPS_TAGS = {v: k for k, v in ExifTags.GPSTAGS.items()}
@@ -35,13 +38,14 @@ def parse_filename_geo(filename: str) -> dict:
     }
 
 
-def parse_source_manifest(raw: str | None) -> dict[str, dict]:
-    """parse manifest.json ต้นฉบับที่ client แนบมา (ถ้ามี) — เครื่องมือบางตัวที่ใช้ดึงรูป
+def load_source_manifest_json() -> dict[str, dict]:
+    """อ่าน manifest.json ต้นฉบับที่ root ของ survey (ถ้ามี) — เครื่องมือบางตัวที่ใช้ดึงรูป
     (เช่น Google Street View scraper) แนบไฟล์นี้มาด้วย มี lat/lng/date ต่อรูปเป็น JSON
     โครงสร้างชัดเจน แม่นและปลอดภัยกว่าการ regex แกะจากชื่อไฟล์ — ใช้เป็น fallback ก่อนชื่อไฟล์
 
     คืน dict คีย์ด้วยชื่อไฟล์ -> {"lat","lon","timestamp"} (มีเท่าที่ parse ได้); คืน {} ถ้าไม่มีไฟล์นี้.
     """
+    raw = s3_repo.read_text(f"{CONFIG.root_prefix}manifest.json")
     if not raw:
         return {}
     try:
@@ -78,10 +82,10 @@ def _to_deg(value, ref) -> float | None:
     return -deg if ref in ("S", "W") else deg
 
 
-def read_exif(data: bytes) -> dict:
-    """คืน {'timestamp', 'lat', 'lon'} จาก bytes ของรูป — ค่าที่หาไม่เจอเป็น None."""
+def read_exif(path: Path) -> dict:
+    """คืน {'timestamp', 'lat', 'lon'} — ค่าที่หาไม่เจอเป็น None."""
     out: dict = {"timestamp": None, "lat": None, "lon": None}
-    with Image.open(io.BytesIO(data)) as img:
+    with Image.open(path) as img:
         exif = img.getexif()
         if not exif:
             return out
@@ -117,15 +121,38 @@ def _interpolate_missing_gps(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def build_manifest(images: list[tuple[str, bytes]], source_manifest: dict[str, dict] | None = None) -> pd.DataFrame:
-    """images = [(filename, bytes)] ของ route เดียว; source_manifest = ผลจาก parse_source_manifest()."""
-    if not images:
-        raise ValueError("ไม่มีรูปให้ ingest")
-    source_manifest = source_manifest or {}
+def migrate_loose_images() -> int:
+    """copy รูปที่ตกค้างอยู่ตรง root ของ survey เข้า raw_images/ (ตามแผนเดิม).
+
+    ใช้ copy ไม่ใช่ move — ของเดิมที่ root ยังอยู่ (ไม่ลบ). idempotent: ข้ามไฟล์ที่ชื่อ
+    ซ้ำกับที่มีใน raw_images/ อยู่แล้ว ไม่ copy ทับ/ซ้ำเวลา ingest รอบถัดไป. คืนจำนวนที่ copy จริง.
+    """
+    loose = s3_repo.list_loose_images()
+    if not loose:
+        return 0
+    existing = {k.rsplit("/", 1)[-1] for k in s3_repo.list_raw_images()}
+    migrated = 0
+    for key in loose:
+        filename = key.rsplit("/", 1)[-1]
+        if filename in existing:
+            continue
+        s3_repo.copy_object(key, f"{CONFIG.raw_prefix}{filename}")
+        migrated += 1
+    return migrated
+
+
+def build_manifest() -> pd.DataFrame:
+    keys = s3_repo.list_raw_images()
+    if not keys:
+        raise FileNotFoundError(f"ไม่พบรูปใน s3://{CONFIG.bucket}/{CONFIG.raw_prefix}")
+
+    source_manifest = load_source_manifest_json()  # โหลดครั้งเดียวนอกลูป ({} ถ้าไม่มีไฟล์)
 
     rows = []
-    for filename, data in images:
-        exif = read_exif(data)
+    for key in keys:
+        filename = key.rsplit("/", 1)[-1]
+        local = s3_repo.download(key, CONFIG.cache_raw_dir / filename)
+        exif = read_exif(local)
         gps_source = "exif" if exif["lat"] is not None and exif["lon"] is not None else "none"
         if exif["lat"] is None or exif["lon"] is None or exif["timestamp"] is None:
             # ลำดับความสำคัญ: EXIF (ทำไปแล้วข้างบน) → manifest.json ต้นฉบับ → ชื่อไฟล์ (regex)
@@ -136,7 +163,7 @@ def build_manifest(images: list[tuple[str, bytes]], source_manifest: dict[str, d
             exif["lat"] = exif["lat"] if exif["lat"] is not None else fallback.get("lat")
             exif["lon"] = exif["lon"] if exif["lon"] is not None else fallback.get("lon")
             exif["timestamp"] = exif["timestamp"] or fallback.get("timestamp")
-        rows.append({"filename": filename, "gps_source": gps_source, **exif})
+        rows.append({"filename": filename, "key": key, "gps_source": gps_source, **exif})
 
     df = pd.DataFrame(rows)
     # coerce เป็น datetime — ถ้าไม่มี EXIF timestamp เลย คอลัมน์จะเป็น object (None ล้วน)
@@ -176,3 +203,14 @@ def validate(df: pd.DataFrame) -> list[str]:
     if n_no_ts:
         warnings.append(f"{n_no_ts} รูปไม่มี DateTimeOriginal (เรียงตามชื่อไฟล์แทน)")
     return warnings
+
+
+def run() -> tuple[pd.DataFrame, list[str]]:
+    """จัดรูปตกค้างเข้า raw_images/ ก่อน → สร้าง manifest → เซฟลง S3 → คืน (df, warnings)."""
+    n_migrated = migrate_loose_images()
+    df = build_manifest()
+    warnings = validate(df)
+    if n_migrated:
+        warnings.insert(0, f"จัดรูป {n_migrated} ไฟล์จาก root เข้า raw_images/ ให้แล้ว (copy)")
+    store.save_manifest(df)
+    return df, warnings

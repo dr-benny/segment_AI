@@ -6,4 +6,5 @@ __pycache__/
 .env
 .env.ports
 uv.lock.bak
+web/
 .claude/

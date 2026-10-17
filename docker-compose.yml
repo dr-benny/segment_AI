@@ -7,27 +7,4 @@ services:
       - "${API_PORT:-8000}:8000"
     env_file:
       - .env
-    environment:
-      # origin ของ web ที่ compose เลือกให้จริง (อาจไม่ใช่ 3000 ถ้าพอร์ตชนแล้วขยับ) —
-      # override ค่า CORS_ORIGINS ที่อาจตั้งไว้ใน .env ให้ตรงกับพอร์ตจริงเสมอ
-      CORS_ORIGINS: http://localhost:${WEB_PORT:-3000},http://127.0.0.1:${WEB_PORT:-3000}
-    volumes:
-      - api_cache:/app/.cache
     restart: unless-stopped
-
-  web:
-    build:
-      context: ./web
-      dockerfile: Dockerfile
-      args:
-        # ต้องชี้ไป localhost:<พอร์ตจริงบน host> เพราะ NEXT_PUBLIC_* ถูกฝังใน browser bundle —
-        # browser อยู่นอก docker network เรียกชื่อ service "api" ตรงๆ ไม่ได้
-        NEXT_PUBLIC_API_BASE_URL: http://localhost:${API_PORT:-8000}
-    ports:
-      - "${WEB_PORT:-3000}:3000"
-    depends_on:
-      - api
-    restart: unless-stopped
-
-volumes:
-  api_cache:

@@ -14,9 +14,5 @@ RUN uv sync --frozen --no-dev --no-install-project
 COPY heat_pipeline ./heat_pipeline
 RUN uv sync --frozen --no-dev
 
-# cache รูปที่ดาวน์โหลดจาก S3 ชั่วคราว — mount volume ทับ path นี้ใน compose
-ENV LOCAL_CACHE_DIR=/app/.cache
-RUN mkdir -p /app/.cache
-
 EXPOSE 8000
 CMD ["uv", "run", "heat-api"]

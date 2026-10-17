@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import pandas as pd
 
-from ..config import CONFIG
-from ..models import CATEGORICAL_SIGNALS, HARD_CUT_LANDMARKS, Segment
+from ..models import CATEGORICAL_SIGNALS, HARD_CUT_LANDMARKS, Segment, SegmentParams
 
 
 def _rolling_mean(rows: list[dict], key: str, n: int = 3) -> float | None:
@@ -13,8 +12,12 @@ def _rolling_mean(rows: list[dict], key: str, n: int = 3) -> float | None:
     return sum(window) / len(window) if window else None
 
 
-def segment(df: pd.DataFrame) -> tuple[list[Segment], list[str]]:
-    """คืน (รายการ segment, log การตัดสินใจ) ตามกติกาความสำคัญ §7.2."""
+def segment(df: pd.DataFrame, params: SegmentParams | None = None) -> tuple[list[Segment], list[str]]:
+    """คืน (รายการ segment, log การตัดสินใจ) ตามกติกาความสำคัญ §7.2.
+
+    params=None → ใช้ค่าเริ่มต้นจาก .env (`SegmentParams.from_config()`).
+    """
+    params = params or SegmentParams.from_config()
     rows = df.to_dict("records")
     log: list[str] = []
     segments: list[Segment] = []
@@ -39,11 +42,11 @@ def segment(df: pd.DataFrame) -> tuple[list[Segment], list[str]]:
             sky_mean = _rolling_mean(current.rows, "sky_view_factor_proxy")
             d_shade = abs((row.get("shade_ratio_visible") or 0) - shade_mean) if shade_mean is not None else 0
             d_sky = abs((row.get("sky_view_factor_proxy") or 0) - sky_mean) if sky_mean is not None else 0
-            big_delta = max(d_shade, d_sky) >= CONFIG.shade_delta_threshold
+            big_delta = max(d_shade, d_sky) >= params.shade_delta_threshold
 
             prev = current.rows[-1]
             changed = [s for s in CATEGORICAL_SIGNALS if row.get(s) != prev.get(s)]
-            if big_delta or len(changed) >= CONFIG.segment_signal_min:
+            if big_delta or len(changed) >= params.segment_signal_min:
                 cut_physical = True
                 sig = ",".join(changed) if changed else "shade/sky"
                 phys_note = f"Δshade={d_shade:.2f} Δsky={d_sky:.2f} signals=[{sig}]"
@@ -52,20 +55,20 @@ def segment(df: pd.DataFrame) -> tuple[list[Segment], list[str]]:
         if is_landmark and current.rows:  # 1) landmark ใหม่ = ตัด (ถ้าผ่าน min length)
             # min length กับ landmark ด้วย — label ของ AI มี noise (รูปติดกันฉากเดียวกัน
             # อาจถูกติดคนละชนิด เช่น canal_edge→intersection) ถ้าตัดทันทีจะได้ segment จิ๋ว 1 รูป
-            if length >= CONFIG.min_segment_m:
+            if length >= params.min_segment_m:
                 log.append(f"[cut] ก่อน {row['filename']}: LANDMARK={landmark} (len {length}m)")
                 close(f"landmark: {landmark}", f"landmark: {landmark}")
             else:
-                log.append(f"[skip] {row['filename']}: LANDMARK={landmark} แต่ segment สั้น ({length}m<{CONFIG.min_segment_m}) รวมต่อ")
-        elif length >= CONFIG.max_segment_m:  # 3) บังคับตัดถ้ายาวเกิน
-            log.append(f"[cut] ก่อน {row['filename']}: MAX_LENGTH ({length}m ≥ {CONFIG.max_segment_m})")
+                log.append(f"[skip] {row['filename']}: LANDMARK={landmark} แต่ segment สั้น ({length}m<{params.min_segment_m}) รวมต่อ")
+        elif length >= params.max_segment_m:  # 3) บังคับตัดถ้ายาวเกิน
+            log.append(f"[cut] ก่อน {row['filename']}: MAX_LENGTH ({length}m ≥ {params.max_segment_m})")
             close("max length reached", "max length reached")
         elif cut_physical:  # 2) physical/context change (ถ้าผ่าน min length)
-            if length >= CONFIG.min_segment_m:
+            if length >= params.min_segment_m:
                 log.append(f"[cut] ก่อน {row['filename']}: PHYSICAL {phys_note} (len {length}m)")
                 close(f"physical change ({phys_note})", f"physical change ({phys_note})")
             else:
-                log.append(f"[skip] {row['filename']}: context เปลี่ยนแต่ segment สั้น ({length}m<{CONFIG.min_segment_m}) รวมต่อ")
+                log.append(f"[skip] {row['filename']}: context เปลี่ยนแต่ segment สั้น ({length}m<{params.min_segment_m}) รวมต่อ")
 
         current.rows.append(row)
 

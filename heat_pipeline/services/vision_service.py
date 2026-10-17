@@ -1,8 +1,6 @@
 """Phase 3 — Vision: สกัด features รายรูปด้วย Google Gemini.
 
-ยิงขนานกันแบบ async (client.aio + semaphore) — ไม่รอทีละรูป เร็วขึ้นหลายเท่า
-เมื่อรูปเยอะ. คง resumable (เซฟเป็นระยะ) และ retry/backoff ต่อรูปไว้.
-run() ยังเป็น sync (CLI/API/job เรียกได้เหมือนเดิม) — ข้างในรัน event loop เอง.
+`_extract_one_async` ยิงแบบ async (client.aio + semaphore คุมจำนวนพร้อมกัน) พร้อม retry/backoff ต่อรูป.
 """
 
 from __future__ import annotations
@@ -15,14 +13,12 @@ import re
 import time
 from pathlib import Path
 
-import pandas as pd
 from google import genai
 from google.genai import types
 from PIL import Image
 
 from ..config import CONFIG
 from ..models import FEATURE_SCHEMA
-from ..repositories import s3_repo, store
 
 # responseSchema สำหรับ Gemini structured output — บังคับรูปทรง JSON ตรง
 _RESPONSE_SCHEMA = {
@@ -139,63 +135,3 @@ async def _extract_one_async(
                 last_err = e
                 await asyncio.sleep(2 ** attempt)  # exponential backoff (ไม่ block loop)
     raise RuntimeError(f"สกัด features ล้มเหลว {path.name}: {last_err}")
-
-
-async def _run_async(
-    todo: list[dict], features: dict, concurrency: int, sync_every: int, system_prompt: str
-) -> tuple[dict, int]:
-    client = _client()
-    sem = asyncio.Semaphore(concurrency)
-
-    async def worker(row: dict) -> tuple[str, dict]:
-        fname = row["filename"]
-        local = await asyncio.to_thread(s3_repo.download, row["key"], CONFIG.cache_raw_dir / fname)
-        return fname, await _extract_one_async(client, local, sem, system_prompt)
-
-    tasks = [asyncio.create_task(worker(r)) for r in todo]
-    done = 0
-    for coro in asyncio.as_completed(tasks):
-        try:
-            fname, feat = await coro
-        except Exception as e:  # noqa: BLE001 — รูปที่ fail ถาวรข้ามไป (resumable รอบหน้าเก็บให้)
-            print(f"  ⚠️  ข้าม: {e}")
-            continue
-        features[fname] = feat
-        done += 1
-        print(f"  [{done}/{len(todo)}] {fname}: shade={feat.get('shade_ratio_visible')}")
-        if done % sync_every == 0:
-            await asyncio.to_thread(store.save_features, features)  # เซฟเป็นระยะ กันตาย
-    await asyncio.to_thread(store.save_features, features)
-    return features, done
-
-
-def run(sync_every: int = 5, concurrency: int | None = None) -> tuple[dict, int, int]:
-    """สกัด features ทุกรูป (ข้ามที่ทำแล้ว) แบบยิงขนานกัน → sync features_raw.json เป็นระยะ.
-
-    run() sync แต่ข้างในเปิด event loop เอง — เรียกจาก CLI/API/job thread ได้เลย.
-    คืน (features สะสมทั้งหมด, จำนวนรูปที่ลองสกัดรอบนี้, จำนวนที่สำเร็จจริงรอบนี้) —
-    แยก attempted/succeeded ไว้เพื่อให้ผู้เรียกแยกแยะ "ไม่มีอะไรต้องทำ" ออกจาก
-    "ลองแล้วแต่ fail หมด" (เช่น Gemini quota หมด) ได้ — ไม่งั้น n_features รวมเฉยๆ
-    จะดูเหมือนสำเร็จทั้งที่จริงคือ fail หมดทุกรูป
-    """
-    df = store.load_manifest()
-    features = store.load_features()
-    todo = [dict(r) for _, r in df.iterrows() if r["filename"] not in features]
-    conc = concurrency or CONFIG.vision_concurrency
-    system_prompt = load_system_prompt()  # อ่าน prompt ครั้งเดียวต่อ run (แก้ไฟล์แล้วรันใหม่ = มีผล)
-    print(f"  สกัด features ({CONFIG.vision_model}, ยิงพร้อมกัน {conc}): ทำแล้ว {len(features)} / เหลือ {len(todo)} รูป")
-
-    if not todo:
-        return features, 0, 0
-    features, succeeded = asyncio.run(_run_async(todo, features, conc, sync_every, system_prompt))
-    return features, len(todo), succeeded
-
-
-def merged_dataframe() -> pd.DataFrame:
-    """รวม manifest + features → DataFrame เดียว หนึ่งแถวต่อรูป."""
-    df = store.load_manifest()
-    features = store.load_features()
-    if not features:
-        raise FileNotFoundError("ยังไม่มี features_raw.json — รัน features ก่อน")
-    feat_df = pd.DataFrame.from_dict(features, orient="index").reset_index(names="filename")
-    return df.merge(feat_df, on="filename", how="inner").reset_index(drop=True)

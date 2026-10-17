@@ -1,4 +1,4 @@
-"""Background job manager — งานยาว (features/organize/run) รันในเธรด คืน job_id ให้ poll.
+"""Background job manager — งานยาวรันในเธรด คืน job_id ให้ poll.
 
 แยกจากชั้น HTTP โดยสิ้นเชิง (ไม่ import FastAPI) — controller ใดก็เรียกได้.
 """
@@ -12,8 +12,6 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-from .. import config
-
 _executor = ThreadPoolExecutor(max_workers=2)
 _JOBS: dict[str, dict[str, Any]] = {}
 _LOCK = threading.Lock()
@@ -23,17 +21,16 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def submit(survey: str, kind: str, fn: Callable[[], Any]) -> dict:
+def submit(kind: str, fn: Callable[[], Any]) -> dict:
     """คิวงาน background → คืน record job (status=queued)."""
     job_id = uuid.uuid4().hex[:12]
     with _LOCK:
         _JOBS[job_id] = {
-            "job_id": job_id, "kind": kind, "survey": survey, "status": "queued",
+            "job_id": job_id, "kind": kind, "status": "queued",
             "created_at": _now(), "finished_at": None, "result": None, "error": None,
         }
 
     def task() -> None:
-        config.set_survey(survey)  # ตั้ง survey context ในเธรดของ job เอง
         _set(job_id, status="running")
         try:
             _set(job_id, status="succeeded", result=fn(), finished_at=_now())

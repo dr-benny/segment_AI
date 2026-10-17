@@ -5,9 +5,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import pandas as pd
+
+from ..config import CONFIG
 
 # feature ที่สกัดต่อรูป (เกณฑ์การแบ่ง segment §7.2 — 8 สัญญาณ)
 FEATURE_SCHEMA = {
@@ -29,6 +31,38 @@ HARD_CUT_LANDMARKS = {"intersection", "turn", "bridge", "alley_entrance", "bus_s
 
 # สัญญาณ categorical — เปลี่ยนพร้อมกันหลายอันแปลว่าบริบทเปลี่ยนชัด
 CATEGORICAL_SIGNALS = ("path_width_class", "boundary_type", "surface_type", "drainage", "land_use", "risk_pattern")
+
+
+@dataclass(frozen=True)
+class SegmentParams:
+    """threshold ของการแบ่ง segment ต่อการเรียกหนึ่งครั้ง — แต่ละ request ได้ชุดของตัวเอง ไม่แชร์กัน."""
+
+    shade_delta_threshold: float
+    segment_signal_min: int
+    min_segment_m: float
+    max_segment_m: float
+
+    def __post_init__(self) -> None:
+        if self.shade_delta_threshold < 0 or self.min_segment_m < 0:
+            raise ValueError("shade_delta_threshold และ min_segment_m ต้องไม่ติดลบ")
+        if self.segment_signal_min < 1:
+            raise ValueError("segment_signal_min ต้อง ≥ 1")
+        if self.min_segment_m >= self.max_segment_m:
+            raise ValueError(f"min_segment_m ({self.min_segment_m}) ต้องน้อยกว่า max_segment_m ({self.max_segment_m})")
+
+    @classmethod
+    def from_config(cls) -> SegmentParams:
+        """ค่าเริ่มต้นจาก .env (CONFIG)."""
+        return cls(
+            shade_delta_threshold=CONFIG.shade_delta_threshold,
+            segment_signal_min=CONFIG.segment_signal_min,
+            min_segment_m=CONFIG.min_segment_m,
+            max_segment_m=CONFIG.max_segment_m,
+        )
+
+    def with_overrides(self, **changes) -> SegmentParams:
+        """copy ที่เปลี่ยนเฉพาะค่าที่ส่งมา — ค่า None ถูกข้าม (ใช้ค่าเดิม) เพื่อส่ง query param ที่ไม่ได้ใส่มาตรงๆ ได้."""
+        return replace(self, **{k: v for k, v in changes.items() if v is not None})
 
 
 @dataclass

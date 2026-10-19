@@ -42,5 +42,10 @@ class Config:
     # จำนวน job ที่รันพร้อมกันใน process นี้
     job_workers: int = _i("JOB_WORKERS", 2)
 
+    # ผล Gemini ต่อรูปเก็บไว้นานเท่านี้ (วินาที, 7 วัน) — ส่งรูปเดิมซ้ำในช่วงนี้ไม่ต้องจ่าย API ใหม่
+    feature_cache_ttl_s: int = _i("FEATURE_CACHE_TTL_S", 604800)
+    # จำนวนรูปสูงสุดใน cache แบบ memory (~1 KB ต่อรูป) — เต็มแล้วไล่อันที่ไม่ได้ใช้นานที่สุดออก
+    feature_cache_max_items: int = _i("FEATURE_CACHE_MAX_ITEMS", 50000)
+
 
 CONFIG = Config()

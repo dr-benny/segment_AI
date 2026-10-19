@@ -6,7 +6,7 @@ import threading
 
 from ..config import CONFIG
 from .feature_cache import FeatureCache, InMemoryFeatureCache, RedisFeatureCache, feature_key, image_sha256
-from .job_store import InMemoryJobStore, JobStore, RedisJobStore
+from .job_store import InMemoryJobStore, JobStore, JobStoreUnavailable, RedisJobStore
 
 _job_store: JobStore | None = None
 _feature_cache: FeatureCache | None = None
@@ -38,7 +38,7 @@ def get_feature_cache() -> FeatureCache:
 
 
 __all__ = [
-    "JobStore", "InMemoryJobStore", "RedisJobStore", "get_job_store",
+    "JobStore", "InMemoryJobStore", "RedisJobStore", "JobStoreUnavailable", "get_job_store",
     "FeatureCache", "InMemoryFeatureCache", "RedisFeatureCache", "get_feature_cache",
     "feature_key", "image_sha256",
 ]

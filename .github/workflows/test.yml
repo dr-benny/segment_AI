@@ -1,0 +1,48 @@
+# รัน test ทุก PR ที่จะเข้า develop/main และทุกครั้งที่ push เข้า develop
+name: test
+
+on:
+  pull_request:
+    branches: [develop, main]
+  push:
+    branches: [develop]
+
+permissions:
+  contents: read
+
+# push ซ้ำใน PR เดิม → ยกเลิกรอบเก่าที่ยังรันอยู่
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      # Redis จริงสำหรับ test ที่ข้ามไปตอนรันในเครื่อง (job store / feature cache)
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 2s --health-timeout 2s --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+
+      # uv อ่านเวอร์ชัน Python จาก .python-version (3.12) แล้วติดตั้งให้เอง
+      - uses: astral-sh/setup-uv@v10.3.0
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Run tests
+        run: uv run --frozen pytest -q
+
+      # ตั้ง REDIS_URL เฉพาะ step นี้ — test อื่นยังใช้ backend แบบ memory เหมือนตอนรันในเครื่อง
+      - name: Run Redis integration tests
+        env:
+          REDIS_URL: redis://localhost:6379/0
+        run: uv run --frozen pytest -q -k real_redis tests/test_job_store.py tests/test_feature_cache.py

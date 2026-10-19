@@ -47,5 +47,9 @@ class Config:
     # จำนวนรูปสูงสุดใน cache แบบ memory (~1 KB ต่อรูป) — เต็มแล้วไล่อันที่ไม่ได้ใช้นานที่สุดออก
     feature_cache_max_items: int = _i("FEATURE_CACHE_MAX_ITEMS", 50000)
 
+    # จำกัดขนาด request ของ POST /segment (รวมทุก route) — เกิน = 413
+    max_images: int = _i("MAX_IMAGES", 500)
+    max_routes: int = _i("MAX_ROUTES", 50)
+
 
 CONFIG = Config()

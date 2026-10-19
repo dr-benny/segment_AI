@@ -2,23 +2,20 @@
 
 from __future__ import annotations
 
-import pandas as pd
-
-from ..models import CATEGORICAL_SIGNALS, HARD_CUT_LANDMARKS, Segment, SegmentParams
+from ..models import CATEGORICAL_SIGNALS, HARD_CUT_LANDMARKS, ImageRecord, Segment, SegmentParams
 
 
-def _rolling_mean(rows: list[dict], key: str, n: int = 3) -> float | None:
-    window = [r[key] for r in rows[-n:] if pd.notna(r.get(key))]
+def _rolling_mean(rows: list[ImageRecord], key: str, n: int = 3) -> float | None:
+    window = [v for r in rows[-n:] if (v := r.get(key)) is not None]
     return sum(window) / len(window) if window else None
 
 
-def segment(df: pd.DataFrame, params: SegmentParams | None = None) -> tuple[list[Segment], list[str]]:
-    """คืน (รายการ segment, log การตัดสินใจ) ตามกติกาความสำคัญ §7.2.
+def segment(images: list[ImageRecord], params: SegmentParams | None = None) -> tuple[list[Segment], list[str]]:
+    """images ของ route เดียว (เรียงแล้ว) → (รายการ segment, log การตัดสินใจ) ตามกติกาความสำคัญ §7.2.
 
     params=None → ใช้ค่าเริ่มต้นจาก .env (`SegmentParams.from_config()`).
     """
     params = params or SegmentParams.from_config()
-    rows = df.to_dict("records")
     log: list[str] = []
     segments: list[Segment] = []
     current = Segment(index=1)
@@ -29,7 +26,7 @@ def segment(df: pd.DataFrame, params: SegmentParams | None = None) -> tuple[list
         segments.append(current)
         current = Segment(index=len(segments) + 1, start_reason=next_start)
 
-    for row in rows:
+    for row in images:
         landmark = row.get("landmark_detected")
         # ตัดเฉพาะตอน "เข้าสู่" landmark ใหม่ — ถ้ารูปก่อนหน้าก็เป็น landmark ชนิดเดียวกัน
         # ถือว่ายังอยู่บริเวณเดิม (เช่นถ่ายถี่ตรงสี่แยกใหญ่ 5 รูปติด) รวมต่อ ไม่ตัดรัว
@@ -56,19 +53,19 @@ def segment(df: pd.DataFrame, params: SegmentParams | None = None) -> tuple[list
             # min length กับ landmark ด้วย — label ของ AI มี noise (รูปติดกันฉากเดียวกัน
             # อาจถูกติดคนละชนิด เช่น canal_edge→intersection) ถ้าตัดทันทีจะได้ segment จิ๋ว 1 รูป
             if length >= params.min_segment_m:
-                log.append(f"[cut] ก่อน {row['filename']}: LANDMARK={landmark} (len {length}m)")
+                log.append(f"[cut] ก่อน {row.filename}: LANDMARK={landmark} (len {length}m)")
                 close(f"landmark: {landmark}", f"landmark: {landmark}")
             else:
-                log.append(f"[skip] {row['filename']}: LANDMARK={landmark} แต่ segment สั้น ({length}m<{params.min_segment_m}) รวมต่อ")
+                log.append(f"[skip] {row.filename}: LANDMARK={landmark} แต่ segment สั้น ({length}m<{params.min_segment_m}) รวมต่อ")
         elif length >= params.max_segment_m:  # 3) บังคับตัดถ้ายาวเกิน
-            log.append(f"[cut] ก่อน {row['filename']}: MAX_LENGTH ({length}m ≥ {params.max_segment_m})")
+            log.append(f"[cut] ก่อน {row.filename}: MAX_LENGTH ({length}m ≥ {params.max_segment_m})")
             close("max length reached", "max length reached")
         elif cut_physical:  # 2) physical/context change (ถ้าผ่าน min length)
             if length >= params.min_segment_m:
-                log.append(f"[cut] ก่อน {row['filename']}: PHYSICAL {phys_note} (len {length}m)")
+                log.append(f"[cut] ก่อน {row.filename}: PHYSICAL {phys_note} (len {length}m)")
                 close(f"physical change ({phys_note})", f"physical change ({phys_note})")
             else:
-                log.append(f"[skip] {row['filename']}: context เปลี่ยนแต่ segment สั้น ({length}m<{params.min_segment_m}) รวมต่อ")
+                log.append(f"[skip] {row.filename}: context เปลี่ยนแต่ segment สั้น ({length}m<{params.min_segment_m}) รวมต่อ")
 
         current.rows.append(row)
 

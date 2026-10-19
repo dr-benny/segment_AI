@@ -8,7 +8,8 @@ import os
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from .routes import router
+from .routes import protected, router
+from .security import check_auth_config
 
 # origin ที่อนุญาตให้เรียก API ข้าม origin ได้ — ตั้งเพิ่มผ่าน .env ได้ (คั่นด้วย comma)
 # ค่าเริ่มต้นครอบคลุม dev server ฝั่ง client ที่ localhost:3000
@@ -17,6 +18,7 @@ _CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", _DEFAULT_ORIGINS).
 
 
 def create_app() -> FastAPI:
+    check_auth_config()  # ไม่มี API_KEYS และไม่ได้ตั้ง AUTH_DISABLED=true → หยุดตั้งแต่ตอนสตาร์ท
     app = FastAPI(
         title="Heat Survey Segmentation API",
         description="แบ่ง segment อัตโนมัติจากรูปสำรวจ heat exposure (Gemini vision + rule-based)",
@@ -29,6 +31,7 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
     app.include_router(router)
+    app.include_router(protected)
     return app
 
 

@@ -9,7 +9,7 @@ import re
 from pathlib import PurePosixPath
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from starlette.datastructures import UploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -18,8 +18,11 @@ from ..models import SegmentParams, schemas
 from ..repositories import JobStoreUnavailable
 from ..services import analysis_service, jobs
 from ..services.analysis_service import RouteInput
+from .security import require_api_key
 
+# /health เปิดให้เรียกได้เสมอ (load balancer / uptime check) — ที่เหลือต้องมี API key
 router = APIRouter()
+protected = APIRouter(dependencies=[Depends(require_api_key)])
 
 _ROUTE_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _MANIFEST_SUFFIX = ".manifest"
@@ -126,7 +129,7 @@ def health() -> schemas.Health:
     return schemas.Health(status="ok", vision_model=CONFIG.vision_model)
 
 
-@router.get("/jobs/{job_id}", response_model=schemas.Job, tags=["segment"])
+@protected.get("/jobs/{job_id}", response_model=schemas.Job, tags=["segment"])
 def get_job(job_id: str) -> dict:
     """สถานะของ job: `queued` → `running` → `succeeded` | `failed` พร้อม progress (รวม/ต่อ route) และ `result` เมื่อเสร็จ."""
     try:
@@ -141,6 +144,7 @@ def get_job(job_id: str) -> dict:
 # --------------------------- segment ---------------------------
 _SEGMENT_DOC = """\
 ส่งรูปหลาย route ใน request เดียว → ได้ `job_id` กลับมา (202) แล้ว poll `GET /jobs/{job_id}` จนเสร็จ.
+ทุก request ต้องมี header `X-API-Key` (ค่าจาก API_KEYS ของ server) — ไม่มี/ผิด → 401.
 
 **multipart/form-data**
 - field `<route>` = ไฟล์รูปของ route นั้น ส่งซ้ำได้ตามจำนวนรูป (`.jpg` `.jpeg` `.png` `.webp`)
@@ -148,7 +152,7 @@ _SEGMENT_DOC = """\
 - ชื่อ route: `A-Z a-z 0-9 _ -` ยาวไม่เกิน 64 ตัว · ชื่อไฟล์ซ้ำข้าม route ได้
 
 ```bash
-curl 'localhost:8000/segment?use_ai=true' \\
+curl 'localhost:8000/segment?use_ai=true' -H 'X-API-Key: <key>' \\
   -F 'sukhumvit=@0001.jpg' -F 'sukhumvit=@0002.jpg' -F 'sukhumvit.manifest=@manifest.json' \\
   -F 'silom=@0001.jpg'
 ```
@@ -157,7 +161,7 @@ curl 'localhost:8000/segment?use_ai=true' \\
 """
 
 
-@router.post(
+@protected.post(
     "/segment",
     response_model=schemas.JobRef,
     status_code=status.HTTP_202_ACCEPTED,
@@ -217,7 +221,7 @@ async def segment(
     return schemas.JobRef(job_id=job["job_id"], status=job["status"], poll=f"/jobs/{job['job_id']}")
 
 
-@router.post("/segment/from-features", response_model=schemas.SegmentResult, tags=["segment"])
+@protected.post("/segment/from-features", response_model=schemas.SegmentResult, tags=["segment"])
 def segment_from_features(body: schemas.ResegmentRequest) -> dict:
     """แบ่ง segment ใหม่จาก `result.routes` ของรอบก่อนด้วย threshold ใหม่ — ไม่เรียก Gemini, ตอบทันที.
 

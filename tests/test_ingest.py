@@ -66,7 +66,7 @@ def test_parse_source_manifest_uses_seq_when_present():
 
 @pytest.mark.parametrize("upload", [["1.jpg", "10.jpg", "2.jpg"], ["10.jpg", "2.jpg", "1.jpg"]])
 def test_auto_order_natural_sort_by_filename(jpeg_bytes, upload):
-    df = ing.build_manifest([(name, jpeg_bytes()) for name in upload])
+    df = ing.build_manifest([(name, jpeg_bytes()) for name in upload], spacing_m=10)
 
     assert list(df["filename"]) == ["1.jpg", "2.jpg", "10.jpg"]
     assert list(df["seq"]) == [1, 2, 3]
@@ -109,7 +109,7 @@ def test_auto_order_by_exif_time(jpeg_bytes):
     t0 = datetime(2026, 7, 1, 9, 0, 0)
     images = [("a.jpg", jpeg_bytes(t0 + timedelta(minutes=2))), ("b.jpg", jpeg_bytes(t0)), ("c.jpg", jpeg_bytes(t0 + timedelta(minutes=1)))]
 
-    df = ing.build_manifest(images)
+    df = ing.build_manifest(images, spacing_m=10)
 
     assert list(df["filename"]) == ["b.jpg", "c.jpg", "a.jpg"]
     assert df.attrs["order_source"] == "exif_time"
@@ -120,7 +120,7 @@ def test_duplicate_exif_times_fall_back_to_filename(jpeg_bytes):
     t0 = datetime(2026, 7, 1, 9, 0, 0)
     images = [("b.jpg", jpeg_bytes(t0)), ("a.jpg", jpeg_bytes(t0))]
 
-    df = ing.build_manifest(images)
+    df = ing.build_manifest(images, spacing_m=10)
 
     assert list(df["filename"]) == ["a.jpg", "b.jpg"]
     assert df.attrs["order_source"] == "filename"
@@ -129,7 +129,7 @@ def test_duplicate_exif_times_fall_back_to_filename(jpeg_bytes):
 def test_order_upload_keeps_client_order(jpeg_bytes):
     upload = ["10.jpg", "1.jpg", "2.jpg"]
 
-    df = ing.build_manifest([(name, jpeg_bytes()) for name in upload], order="upload")
+    df = ing.build_manifest([(name, jpeg_bytes()) for name in upload], order="upload", spacing_m=10)
 
     assert list(df["filename"]) == upload
     assert df.attrs["order_source"] == "upload"
@@ -161,6 +161,76 @@ def test_exif_time_gap_warning_still_works(jpeg_bytes):
     t0 = datetime(2026, 7, 1, 9, 0, 0)
     images = [("a.jpg", jpeg_bytes(t0)), ("b.jpg", jpeg_bytes(t0 + timedelta(hours=1)))]
 
-    warnings = ing.validate(ing.build_manifest(images))
+    warnings = ing.validate(ing.build_manifest(images, spacing_m=10))
 
     assert any("กระโดด 60 นาที" in w for w in warnings)
+
+
+# ---------------------------------------------------- coordinates / spacing_m (#12)
+def _no_gps_route(jpeg_bytes, n=10):
+    return [(f"{i:04d}.jpg", jpeg_bytes()) for i in range(1, n + 1)]
+
+
+def test_route_without_coordinates_fails_without_spacing(jpeg_bytes):
+    with pytest.raises(ValueError, match="spacing_m"):
+        ing.build_manifest(_no_gps_route(jpeg_bytes))
+
+
+def test_route_with_one_coordinate_still_fails(jpeg_bytes):
+    images = [(A, jpeg_bytes())] + _no_gps_route(jpeg_bytes, 3)  # มีพิกัดจริงแค่ 1 รูป
+
+    with pytest.raises(ValueError, match="1 จาก 4"):
+        ing.build_manifest(images)
+
+
+def test_spacing_m_gives_assumed_distances(jpeg_bytes):
+    df = ing.build_manifest(_no_gps_route(jpeg_bytes), spacing_m=15)
+
+    assert df["cum_distance_m"].tolist() == [i * 15.0 for i in range(10)]  # 0, 15, …, 135
+    assert set(df["gps_source"]) == {"assumed_spacing"}
+    assert df["lat"].isna().all() and df["lon"].isna().all()
+    assert not df["gps_interpolated"].any()
+    assert any("ระยะสมมติ 15" in w for w in ing.validate(df))
+
+
+def test_spacing_m_ignored_when_route_has_coordinates(jpeg_bytes):
+    images = [(A, jpeg_bytes()), (B, jpeg_bytes())]
+
+    df = ing.build_manifest(images, spacing_m=15)
+
+    assert 27 < df["cum_distance_m"].iloc[1] < 29  # haversine จริง ไม่ใช่ 15
+    assert "assumed_spacing" not in set(df["gps_source"])
+
+
+@pytest.mark.parametrize("bad", [0, -5])
+def test_spacing_m_must_be_positive(jpeg_bytes, bad):
+    with pytest.raises(ValueError, match="spacing_m"):
+        ing.build_manifest(_no_gps_route(jpeg_bytes), spacing_m=bad)
+
+
+def test_single_image_route_does_not_fail(jpeg_bytes):
+    df = ing.build_manifest([("only.jpg", jpeg_bytes())])
+
+    assert len(df) == 1
+    assert df["cum_distance_m"].tolist() == [0.0]
+
+
+def test_manifest_with_only_date_is_not_reported_as_manifest_gps(jpeg_bytes):
+    images = [(A, jpeg_bytes()), (B, jpeg_bytes())]
+    manifest = ing.parse_source_manifest(f'[{{"file": "{A}", "date": "2025-12"}}, {{"file": "{B}", "date": "2025-12"}}]')
+
+    df = ing.build_manifest(images, manifest)
+
+    # manifest มีแค่ date → พิกัดต้องมาจากชื่อไฟล์ (ไม่ถูกบัง และไม่ถูกนับเป็น manifest_json)
+    assert list(df["gps_source"]) == ["filename", "filename"]
+    assert not df["gps_interpolated"].any()
+    assert df["lat"].tolist() == [13.749199, 13.749301]
+
+
+def test_manifest_coordinates_still_preferred_over_filename(jpeg_bytes):
+    manifest = ing.parse_source_manifest(f'[{{"file": "{A}", "lat": 1.0, "lng": 2.0}}]')
+
+    df = ing.build_manifest([(A, jpeg_bytes()), (B, jpeg_bytes())], manifest)
+
+    assert df.iloc[0]["gps_source"] == "manifest_json"
+    assert (df.iloc[0]["lat"], df.iloc[0]["lon"]) == (1.0, 2.0)

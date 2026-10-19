@@ -160,35 +160,46 @@ def _order(df: pd.DataFrame, order: str) -> tuple[pd.DataFrame, str]:
 
 
 def build_manifest(
-    images: list[tuple[str, bytes]], source_manifest: dict[str, dict] | None = None, order: str = "auto"
+    images: list[tuple[str, bytes]],
+    source_manifest: dict[str, dict] | None = None,
+    order: str = "auto",
+    spacing_m: float | None = None,
 ) -> pd.DataFrame:
     """images = [(filename, bytes)] ของ route เดียว ตามลำดับที่ client ส่งมา; source_manifest = ผลจาก
     parse_source_manifest(); order = auto|upload|filename|timestamp (ดู `_order`).
+
+    spacing_m: ระยะสมมติต่อรูป (เมตร) ใช้เฉพาะ route ที่มีรูปที่มีพิกัดจริงไม่ถึง 2 รูป —
+    ไม่ส่งมาแล้ว route ไม่มีพิกัด → ValueError (ไม่งั้นระยะเป็น 0 หมด ได้ segment เดียวแบบเงียบๆ).
 
     คืน DataFrame ที่เรียงแล้ว มีคอลัมน์ `seq` (1, 2, 3, …) และ `df.attrs["order_source"]`
     (manifest / exif_time / filename / upload).
     """
     if not images:
         raise ValueError("ไม่มีรูปให้ ingest")
+    if spacing_m is not None and spacing_m <= 0:
+        raise ValueError(f"spacing_m ต้องมากกว่า 0 (ได้ {spacing_m})")
     source_manifest = source_manifest or {}
 
     rows = []
     for upload_index, (filename, data) in enumerate(images):
         exif = read_exif(data)
         ts_precision = "second" if exif["timestamp"] is not None else None
-        # แยก order ออกก่อน — entry ที่เหลือใช้เป็น fallback พิกัด/เวลาเหมือนเดิม
+        # แยก order ออกก่อน — entry ที่เหลือใช้เป็น fallback พิกัด/เวลา
         from_manifest = dict(source_manifest.get(filename, {}))
         manifest_order = from_manifest.pop("order", None)
+        from_filename = parse_filename_geo(filename)
         gps_source = "exif" if exif["lat"] is not None and exif["lon"] is not None else "none"
-        if exif["lat"] is None or exif["lon"] is None or exif["timestamp"] is None:
-            # ลำดับความสำคัญ: EXIF (ทำไปแล้วข้างบน) → manifest.json ต้นฉบับ → ชื่อไฟล์ (regex)
-            fallback = from_manifest or parse_filename_geo(filename)
-            if fallback and exif["lat"] is None and exif["lon"] is None:
-                gps_source = "manifest_json" if from_manifest else "filename"
-            exif["lat"] = exif["lat"] if exif["lat"] is not None else fallback.get("lat")
-            exif["lon"] = exif["lon"] if exif["lon"] is not None else fallback.get("lon")
-            if exif["timestamp"] is None and fallback.get("timestamp") is not None:
-                exif["timestamp"] = fallback["timestamp"]
+        if gps_source == "none":
+            # พิกัด: EXIF (ข้างบน) → manifest.json ต้นฉบับ → ชื่อไฟล์ — เลือกแหล่งแรกที่มีทั้ง lat และ lon
+            # (manifest ที่มีแค่ date จึงไม่บังพิกัดในชื่อไฟล์ และไม่ถูกนับเป็น manifest_json)
+            for source, candidate in (("manifest_json", from_manifest), ("filename", from_filename)):
+                if candidate.get("lat") is not None and candidate.get("lon") is not None:
+                    exif["lat"], exif["lon"], gps_source = candidate["lat"], candidate["lon"], source
+                    break
+        if exif["timestamp"] is None:
+            fallback_ts = from_manifest.get("timestamp") or from_filename.get("timestamp")
+            if fallback_ts is not None:
+                exif["timestamp"] = fallback_ts
                 ts_precision = "month"
         rows.append(
             {
@@ -208,16 +219,34 @@ def build_manifest(
     df, order_source = _order(df, order)
     df = df.drop(columns=["manifest_order", "upload_index"])
     df.insert(0, "seq", range(1, len(df) + 1))
-    df = _interpolate_missing_gps(df)
 
-    cum = [0.0]
-    for i in range(1, len(df)):
-        prev, cur = df.iloc[i - 1], df.iloc[i]
-        step = 0.0
-        if pd.notna(prev["lat"]) and pd.notna(cur["lat"]):
-            step = haversine_m(prev["lat"], prev["lon"], cur["lat"], cur["lon"])
-        cum.append(cum[-1] + step)
-    df["cum_distance_m"] = [round(c, 2) for c in cum]
+    # นับรูปที่มีพิกัดจริงก่อน interpolate — ไม่ถึง 2 รูปแปลว่าคำนวณระยะทางจริงไม่ได้
+    n_real = int((df["gps_source"] != "none").sum())
+    if len(df) > 1 and n_real < 2:
+        if spacing_m is None:
+            raise ValueError(
+                f"route นี้มีรูปที่มีพิกัดจริงแค่ {n_real} จาก {len(df)} รูป จึงคำนวณระยะทางไม่ได้ — แก้ได้โดย: "
+                "เปิด GPS ให้รูปมีพิกัดใน EXIF, แนบ <route>.manifest ที่มี lat/lng, "
+                "ตั้งชื่อไฟล์แบบ {seq}_{YYYY-MM}_{lat}_{lon}_h{heading}.jpg, "
+                "หรือส่ง spacing_m (ระยะห่างโดยประมาณต่อรูป เป็นเมตร)"
+            )
+        # ใช้ระยะสมมติตามลำดับรูป — รูปที่ไม่มีพิกัดไม่เดาพิกัดให้ (lat/lon ว่าง)
+        df["lat"] = pd.to_numeric(df["lat"], errors="coerce")
+        df["lon"] = pd.to_numeric(df["lon"], errors="coerce")
+        df["gps_interpolated"] = False
+        df.loc[df["gps_source"] == "none", "gps_source"] = "assumed_spacing"
+        df["cum_distance_m"] = [round(i * spacing_m, 2) for i in range(len(df))]
+        df.attrs["spacing_m"] = spacing_m
+    else:
+        df = _interpolate_missing_gps(df)
+        cum = [0.0]
+        for i in range(1, len(df)):
+            prev, cur = df.iloc[i - 1], df.iloc[i]
+            step = 0.0
+            if pd.notna(prev["lat"]) and pd.notna(cur["lat"]):
+                step = haversine_m(prev["lat"], prev["lon"], cur["lat"], cur["lon"])
+            cum.append(cum[-1] + step)
+        df["cum_distance_m"] = [round(c, 2) for c in cum]
     # ช่องว่างเวลาคิดจาก EXIF ระดับวินาทีเท่านั้น — ระดับเดือนจะได้ช่องว่างหลอกเป็นสิบวัน
     exif_ts = df["timestamp"].where(df["ts_precision"] == "second")
     df["time_gap_s"] = exif_ts.diff().dt.total_seconds()
@@ -233,6 +262,11 @@ def validate(df: pd.DataFrame) -> list[str]:
     n_from_filename = int((df["gps_source"] == "filename").sum())
     if n_from_filename:
         warnings.append(f"{n_from_filename} รูปไม่มี GPS ใน EXIF/manifest.json — ใช้พิกัดที่ฝังในชื่อไฟล์แทน")
+    n_assumed = int((df["gps_source"] == "assumed_spacing").sum())
+    if n_assumed:
+        warnings.append(
+            f"{n_assumed} รูปไม่มีพิกัด — ใช้ระยะสมมติ {df.attrs.get('spacing_m')} m ต่อรูปตามลำดับแทนระยะจริง"
+        )
     n_interp = int(df["gps_interpolated"].sum())
     if n_interp:
         warnings.append(f"เติม GPS ให้ {n_interp} รูปที่หาไม่เจอทั้ง EXIF, manifest.json, และชื่อไฟล์ (interpolate จากรูปข้างเคียง)")

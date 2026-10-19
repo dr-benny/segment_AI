@@ -13,6 +13,10 @@ import time
 from typing import Any, Callable, Protocol
 
 
+class JobStoreUnavailable(RuntimeError):
+    """backend ของ job store ใช้ไม่ได้ (เช่น Redis ล่ม) — ชั้น API แปลงเป็น 503."""
+
+
 class JobStore(Protocol):
     def get(self, job_id: str) -> dict[str, Any] | None: ...
 
@@ -71,19 +75,28 @@ class RedisJobStore:
             import redis  # lazy — ติดตั้ง/ใช้เฉพาะตอนตั้ง REDIS_URL
 
             client = redis.Redis.from_url(url, decode_responses=True)
+        import redis
+
         self._redis = client
         self._ttl_s = int(ttl_s)
+        self._errors: tuple[type[BaseException], ...] = (redis.exceptions.RedisError, OSError)
 
     @staticmethod
     def key(job_id: str) -> str:
         return f"job:{job_id}"
 
     def get(self, job_id: str) -> dict[str, Any] | None:
-        raw = self._redis.get(self.key(job_id))
+        try:
+            raw = self._redis.get(self.key(job_id))
+        except self._errors as e:
+            raise JobStoreUnavailable(f"อ่าน job จาก Redis ไม่ได้: {e}") from e
         return json.loads(raw) if raw else None
 
     def put(self, job: dict[str, Any]) -> None:
-        self._redis.set(self.key(job["job_id"]), json.dumps(job, default=str), ex=self._ttl_s)
+        try:
+            self._redis.set(self.key(job["job_id"]), json.dumps(job, default=str), ex=self._ttl_s)
+        except self._errors as e:
+            raise JobStoreUnavailable(f"เขียน job ลง Redis ไม่ได้: {e}") from e
 
     def update(self, job_id: str, **fields: Any) -> dict[str, Any] | None:
         job = self.get(job_id)

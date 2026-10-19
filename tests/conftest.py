@@ -9,11 +9,11 @@ _EXIF_DATETIME = 306  # DateTime (IFD0) — read_exif ใช้เป็น fall
 
 @pytest.fixture
 def jpeg_bytes():
-    """สร้างรูป JPEG เล็กๆ ใน memory — ใส่ `taken_at` เพื่อฝังเวลาถ่ายใน EXIF (ไม่ใส่ = ไม่มี EXIF)."""
+    """สร้างรูป JPEG ใน memory — `taken_at` ฝังเวลาถ่ายใน EXIF, `color` ทำให้ได้รูป (และ hash) ต่างกัน."""
 
-    def make(taken_at: datetime | None = None) -> bytes:
+    def make(taken_at: datetime | None = None, color: tuple[int, int, int] = (0, 0, 0), size=(8, 8)) -> bytes:
         buf = io.BytesIO()
-        img = Image.new("RGB", (8, 8))
+        img = Image.new("RGB", size, color)
         if taken_at is None:
             img.save(buf, format="JPEG")
         else:

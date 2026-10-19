@@ -12,16 +12,16 @@ import json
 import os
 import re
 from collections import defaultdict
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
 
-import pandas as pd
 from google import genai
 from google.genai import types
 from PIL import Image
 
 from ..config import CONFIG
-from ..models import FEATURE_SCHEMA
+from ..models import FEATURE_SCHEMA, ImageRecord
 from ..repositories import feature_key, get_feature_cache, image_sha256
 
 # รูปหนึ่งรูปใน job อ้างด้วย (route, filename) — ชื่อไฟล์ซ้ำข้าม route ได้
@@ -247,15 +247,9 @@ def extract_all(
     )
 
 
-def merge(df: pd.DataFrame, features: dict[str, dict]) -> pd.DataFrame:
-    """รวม manifest ของ route หนึ่งกับ features (filename -> features) → หนึ่งแถวต่อรูป.
+def merge(images: list[ImageRecord], features: dict[str, dict]) -> list[ImageRecord]:
+    """ใส่ features (filename -> features) ให้รูปของ route หนึ่ง → คงลำดับเดิม.
 
     รูปที่ไม่มี features (สกัดไม่สำเร็จ) ถูกตัดออก — ถ้าเก็บไว้ ค่าว่างจะถูกนับเป็น "บริบทเปลี่ยน" แล้วตัด segment หลอก.
-    คงลำดับและ `df.attrs` (เช่น order_source) ไว้.
     """
-    feat_df = pd.DataFrame.from_dict(features, orient="index").reset_index(names="filename")
-    if feat_df.empty:
-        feat_df = pd.DataFrame(columns=["filename"])
-    out = df.merge(feat_df, on="filename", how="inner").reset_index(drop=True)
-    out.attrs = dict(df.attrs)
-    return out
+    return [replace(img, features=features[img.filename]) for img in images if img.filename in features]

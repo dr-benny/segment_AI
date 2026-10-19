@@ -5,9 +5,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
-
-import pandas as pd
+from dataclasses import dataclass, field, fields, replace
+from datetime import datetime
+from typing import Any
 
 from ..config import CONFIG
 
@@ -66,30 +66,69 @@ class SegmentParams:
 
 
 @dataclass
+class ImageRecord:
+    """รูปหนึ่งรูปใน route ที่เรียงลำดับแล้ว — ค่าที่ไม่มีเป็น None เสมอ (ไม่มี NaN/NaT)."""
+
+    seq: int
+    filename: str
+    timestamp: datetime | None = None
+    ts_precision: str | None = None  # "second" = EXIF, "month" = manifest/ชื่อไฟล์
+    lat: float | None = None
+    lon: float | None = None
+    gps_source: str = "none"  # exif | manifest_json | filename | assumed_spacing | none
+    gps_interpolated: bool = False
+    cum_distance_m: float = 0.0
+    time_gap_s: float | None = None  # ห่างจากรูปก่อนหน้า (เฉพาะเวลา EXIF ทั้งสองรูป)
+    features: dict[str, Any] | None = None  # ผลจาก Gemini (None = ยังไม่มี / โหมดไม่ใช้ AI)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        """อ่าน field หรือ feature ด้วยชื่อเดียวกัน (เช่น "filename", "shade_ratio_visible")."""
+        if key in _IMAGE_FIELDS:
+            return getattr(self, key)
+        return (self.features or {}).get(key, default)
+
+
+_IMAGE_FIELDS = {f.name for f in fields(ImageRecord)}
+
+
+@dataclass
+class RouteManifest:
+    """ผล ingest ของ route หนึ่ง: รูปที่เรียงแล้ว + ข้อมูลที่ใช้ทั้ง route."""
+
+    images: list[ImageRecord]
+    order_source: str  # manifest | exif_time | filename | upload
+    spacing_m: float | None = None  # ตั้งค่าเมื่อใช้ระยะสมมติแทนพิกัดจริง
+
+    @property
+    def total_distance_m(self) -> float:
+        return float(self.images[-1].cum_distance_m) if self.images else 0.0
+
+
+@dataclass
 class Segment:
     """ช่วงเส้นทางหนึ่งช่วง = รูปต่อเนื่องกันที่บริบทใกล้เคียงกัน."""
 
     index: int
-    rows: list[dict] = field(default_factory=list)
+    rows: list[ImageRecord] = field(default_factory=list)
     start_reason: str = "survey start"
     end_reason: str = ""
 
     @property
     def filenames(self) -> list[str]:
-        return [r["filename"] for r in self.rows]
+        return [r.filename for r in self.rows]
 
     @property
     def length_m(self) -> float:
         if not self.rows:
             return 0.0
-        return round(self.rows[-1]["cum_distance_m"] - self.rows[0]["cum_distance_m"], 1)
+        return round(self.rows[-1].cum_distance_m - self.rows[0].cum_distance_m, 1)
 
     def avg(self, key: str) -> float | None:
-        vals = [r[key] for r in self.rows if pd.notna(r.get(key))]
+        vals = [v for r in self.rows if (v := r.get(key)) is not None]
         return round(sum(vals) / len(vals), 3) if vals else None
 
     def mode(self, key: str) -> str | None:
-        vals = [r[key] for r in self.rows if r.get(key)]
+        vals = [v for r in self.rows if (v := r.get(key))]
         return max(set(vals), key=vals.count) if vals else None
 
     def name(self) -> str:
@@ -98,7 +137,7 @@ class Segment:
             lm = r.get("landmark_detected")
             if lm and lm != "none":
                 return f"segment_{self.index:02d}_{lm}"
-        if not any(pd.notna(r.get("shade_ratio_visible")) for r in self.rows):
+        if not any(r.get("shade_ratio_visible") is not None for r in self.rows):
             # ไม่มี features จาก vision เลย (โหมดปิด AI) — แบ่งตามระยะทางอย่างเดียว
             return f"segment_{self.index:02d}_by_distance"
         shade = self.avg("shade_ratio_visible") or 0

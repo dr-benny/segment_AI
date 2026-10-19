@@ -1,5 +1,11 @@
 import io
+import os
 from datetime import datetime
+
+# ตั้งก่อน heat_pipeline ถูก import (CONFIG อ่าน env ครั้งเดียว) — test ไม่ขึ้นกับ .env / env ของเครื่อง
+TEST_API_KEY = "test-key"
+os.environ["API_KEYS"] = TEST_API_KEY
+os.environ.pop("AUTH_DISABLED", None)
 
 import pytest
 from PIL import Image

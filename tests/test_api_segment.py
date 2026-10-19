@@ -15,7 +15,7 @@ from heat_pipeline.repositories import InMemoryFeatureCache, InMemoryJobStore, J
 from heat_pipeline.services import jobs
 from heat_pipeline.services import vision_service as vision
 
-client = TestClient(app)
+client = TestClient(app, headers={"X-API-Key": "test-key"})
 
 FEAT = {
     "shade_ratio_visible": 0.5, "sky_view_factor_proxy": 0.3, "path_width_class": "medium",

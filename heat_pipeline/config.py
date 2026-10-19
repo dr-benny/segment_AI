@@ -35,5 +35,12 @@ class Config:
     min_segment_m: float = _f("MIN_SEGMENT_M", 20)
     max_segment_m: float = _f("MAX_SEGMENT_M", 100)
 
+    # ว่าง = เก็บ job ใน memory ของ process (ใช้ได้กับ uvicorn worker เดียว); ตั้งค่า = ใช้ Redis
+    redis_url: str = os.getenv("REDIS_URL", "")
+    # job record หายไปเองถ้าไม่มีการ update เกินเท่านี้ (วินาที) — นับใหม่ทุกครั้งที่ job อัปเดต
+    job_ttl_s: int = _i("JOB_TTL_S", 900)
+    # จำนวน job ที่รันพร้อมกันใน process นี้
+    job_workers: int = _i("JOB_WORKERS", 2)
+
 
 CONFIG = Config()

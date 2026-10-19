@@ -1,177 +1,342 @@
-# Heat Survey Auto-Segmentation Pipeline
+# Heat Survey Segmentation API
 
-ระบบแบ่ง segment อัตโนมัติสำหรับงานสำรวจ Heat Exposure บนเส้นทางเดินเท้า
-อัปโหลดรูปเข้า S3 → Gemini vision สกัด features รายรูป → แบ่ง segment อัตโนมัติ
-(physical change + landmark + length constraint) → เขียนผลลง `<survey>/segments/`
-พร้อม `reason.txt` / `features.json` → ต่อยอดเป็นตาราง Heat Risk
+An HTTP API that splits walking-path survey photos into segments for heat exposure analysis.
 
-แผนงานเต็ม: [.claude/heat_survey_pipeline_plan.md](.claude/heat_survey_pipeline_plan.md)
+You upload the photos of one or more routes. For each route the service orders the photos, works
+out where each one was taken and how far along the route it is, asks Google Gemini to describe each
+photo (shade, sky view, surface, path width, landmarks and so on), and then cuts the route into
+segments wherever the surroundings change. You get the segments back as JSON.
 
-## ติดตั้ง (ใช้ uv)
+Nothing is stored. Photos are resized in memory as they arrive and dropped when the job finishes.
+The only things kept are job results (15 minutes) and the Gemini answer for each photo (7 days), so
+sending the same photo again doesn't cost another API call.
 
-```bash
-uv sync                       # สร้าง venv + ติดตั้ง dependencies จาก pyproject.toml
-cp .env.example .env          # แล้วเติม S3_BUCKET, SURVEY_PREFIX, GEMINI_API_KEY, AWS creds
-```
+## Quick start
 
-> ต้องมี [uv](https://docs.astral.sh/uv/) — ติดตั้ง: `curl -LsSf https://astral.sh/uv/install.sh | sh`
-
-## รันด้วย Docker Compose (ทางเลือก — ไม่ต้องติดตั้ง uv/node เอง)
+You need [uv](https://docs.astral.sh/uv/) and a Gemini API key. uv installs Python 3.12 for you.
 
 ```bash
-cp .env.example .env          # เติมค่าจริงก่อน (เหมือนวิธี uv ด้านบน)
-./scripts/up.sh                # build + รันทั้ง backend และ frontend
+uv sync
+cp .env.example .env
 ```
 
-`scripts/up.sh` จะ**หาพอร์ตว่างให้อัตโนมัติ** — ถ้า `8000`/`3000` ถูกใช้อยู่แล้ว (เช่นรัน
-`uv run heat-api` / `npm run dev` ค้างอยู่ หรือมี container อื่นครองพอร์ตนี้) จะขยับไปพอร์ตถัดไปให้เอง
-แล้วพิมพ์ URL จริงที่ใช้ได้ออกมา (`.env.ports` เก็บพอร์ตที่เลือกไว้ ไม่ต้อง commit)
+Edit `.env` and set at least:
 
 ```
-==> Backend  will be at http://localhost:8001
-==> Frontend will be at http://localhost:3002
+GEMINI_API_KEY=your-gemini-key
+API_KEYS=pick-a-long-random-string
 ```
 
-หยุดและลบ container: `docker compose --env-file .env.ports down`
+Then start the server:
 
-**โครงสร้าง compose:**
-| service | build จาก | สิ่งที่ทำ |
+```bash
+uv run heat-api
+```
+
+It listens on port 8000. Interactive docs are at http://localhost:8000/docs. If something else
+already uses port 8000, run it on another port:
+
+```bash
+uv run uvicorn heat_pipeline.api.app:app --port 8001
+```
+
+Try it without spending anything on Gemini (`use_ai=false` segments by distance only):
+
+```bash
+curl -H 'X-API-Key: pick-a-long-random-string' \
+  'localhost:8000/segment?use_ai=false&spacing_m=15' \
+  -F 'test=@photo1.jpg' -F 'test=@photo2.jpg' -F 'test=@photo3.jpg'
+```
+
+## Configuration
+
+All settings live in `.env`. `.env.example` lists every option with a short description. The ones
+you are most likely to change:
+
+| Setting | Default | What it does |
 |---|---|---|
-| `api` | [Dockerfile](Dockerfile) (root) — `uv sync --frozen` | FastAPI backend, อ่าน secret จาก `.env` |
-| `web` | [web/Dockerfile](web/Dockerfile) — multi-stage `npm ci` → `next build` → `next start` | Next.js frontend, build-arg `NEXT_PUBLIC_API_BASE_URL` ชี้กลับไปพอร์ต `api` จริงบน host (ต้องเป็น `localhost` เพราะ browser อยู่นอก docker network เรียกชื่อ service ตรงๆ ไม่ได้) |
+| `API_KEYS` | (none) | Keys clients send in `X-API-Key`, comma separated. The server won't start without one. |
+| `AUTH_DISABLED` | `false` | Set to `true` to skip the key check. Local development only. |
+| `GEMINI_API_KEY` | (none) | Needed for `use_ai=true`. |
+| `VISION_MODEL` | `gemini-2.5-flash` | `gemini-2.5-pro` is more accurate and more expensive. |
+| `VISION_CONCURRENCY` | `5` | Photos sent to Gemini at the same time. Lower it if you hit 429s from Google. |
+| `SHADE_DELTA_THRESHOLD`, `SEGMENT_SIGNAL_MIN`, `MIN_SEGMENT_M`, `MAX_SEGMENT_M` | `0.25`, `2`, `20`, `100` | Default segmentation thresholds. See [Tuning](#tuning). |
+| `REDIS_URL` | (none) | Use Redis for jobs and the cache instead of process memory. |
+| `MAX_IMAGES`, `MAX_ROUTES` | `500`, `50` | Per request. |
+| `MAX_IMAGE_MB`, `MAX_REQUEST_MB` | `20`, `1024` | Per file and per request. |
+| `MAX_QUEUED_JOBS` | `4` | Jobs waiting or running at once. More than that gets a 429. |
 
-รูปที่ดาวน์โหลดจาก S3 ระหว่าง ingest จะ cache ไว้ใน named volume `api_cache` (ไม่หายตอน restart container)
-
-## โครงสร้าง S3 เป้าหมาย
-
-```
-s3://<bucket>/<survey_prefix>/
-├── raw_images/              ← รูปดิบ (ingest จัดเข้าให้อัตโนมัติถ้าอัปโหลดไว้ตรง root)
-├── _pipeline_outputs/       ← manifest.csv, features_raw.json, segmentation_log.txt, segment_summary.csv
-└── segments/
-    └── segment_01_shaded_treeline/
-        ├── IMG_0001.jpg ...
-        ├── reason.txt
-        └── features.json
-```
-
-**อัปโหลดรูปไว้ตรงไหนของ survey ก็ได้** — ตอนกด ingest ระบบจะเช็คก่อนว่ามีรูปตกค้างอยู่ตรง
-root (นอก `raw_images/`/`segments/`/`_pipeline_outputs/`) ไหม ถ้ามีจะ **copy** (ไม่ลบต้นฉบับ)
-เข้า `raw_images/` ให้อัตโนมัติก่อนเริ่มอ่าน manifest ทุกครั้ง — idempotent (รันซ้ำไม่ copy ซ้ำ)
-
-**GPS/เวลา:** อ่านตามลำดับความสำคัญ 4 ชั้น (คอลัมน์ `gps_source` ใน manifest.csv บอกว่าแต่ละรูปได้มาจากไหน):
-
-1. **EXIF** ของรูป (`DateTimeOriginal` + `GPSInfo`) — ตรงที่สุดถ้ามี
-2. **`manifest.json`** ต้นฉบับที่ root ของ survey (ถ้ามี) — บางเครื่องมือถ่าย/ดึงรูป (เช่น
-   Google Street View scraper) แนบไฟล์นี้มาด้วย มี `lat`/`lng`/`date` ต่อรูปเป็น JSON โครงสร้าง
-   ชัดเจน แม่นกว่าและปลอดภัยกว่าการแกะจากชื่อไฟล์
-3. **ชื่อไฟล์** ถ้าตรงรูปแบบ `{seq}_{YYYY-MM}_{lat}_{lon}_h{heading}.jpg` เช่น
-   `0001_2025-12_13.749199_100.531266_h188.jpg` (ใช้ regex แกะ)
-4. **interpolate** จากรูปข้างเคียงเป็นทางเลือกสุดท้าย ถ้าไม่มีทั้ง 3 ข้อบน
-
-ค่าใน `gps_source`: `exif` / `manifest_json` / `filename` / `none`
-
-## วิธีใช้ — Backend (FastAPI) + Frontend (Next.js) แยกกันคนละ process
-
-Backend เป็น **REST API ล้วน** (ไม่มีหน้าเว็บฝังในตัวแล้ว) — frontend อยู่ที่ [web/](web/) เป็น Next.js
-แยก process กันคนละพอร์ต คุยกันผ่าน HTTP (เปิด CORS ให้แล้ว):
+To generate an API key:
 
 ```bash
-# terminal 1 — backend
-uv run heat-api                 # http://localhost:8000  (docs: /docs)
-
-# terminal 2 — frontend
-cd web && npm install           # ครั้งแรกครั้งเดียว
-npm run dev                     # http://localhost:3000
+python -c "import secrets; print(secrets.token_urlsafe(32))"
 ```
 
-เปิด **http://localhost:3000** ในเบราว์เซอร์ — หน้าเว็บกดๆ เดียวจบ (ไม่ต้องใช้ terminal ต่อ):
-คลิก survey ที่ต้องการ (การ์ดขยายในที่เดิม ไม่กระโดดหน้า) มีแท็บ **🖼 รูปภาพ** (ดูรูปดิบ/รูปในแต่ละ
-segment พร้อม lightbox) กับ **⚙ จัดการ pipeline** (ingest → features → preview → organize → summary)
-งานที่ใช้เวลานาน (features/organize/run) หน้าเว็บ poll สถานะให้อัตโนมัติจนเสร็จ — ไม่ต้องพิมพ์ชื่อ survey
-เอง, กด "+ สร้าง survey ใหม่" อัปโหลดรูปสร้าง survey ใหม่ได้จากหน้าเว็บเลย
+Give each person or system its own key, so you can revoke one without affecting the others. To
+revoke or add a key, edit `API_KEYS` and restart the server. Treat keys like passwords: whoever has
+one can spend your Gemini quota.
 
-REST API docs (Swagger) อยู่ที่ **http://localhost:8000/docs** — ใช้เรียกจากสคริปต์/curl ได้เช่นกัน:
-
-ออกแบบเป็น **survey-scoped** (1 service รองรับหลาย survey) + **background job** สำหรับงานยาว:
-
-| Method & Path | เฟส | แบบ | ทำอะไร |
-|---|---|---|---|
-| `GET /health` | — | sync | เช็คสถานะ + bucket + โมเดล |
-| `GET /surveys` | — | sync | รายชื่อ survey ทั้งหมด + สถานะแต่ละเฟส (ingest/features/segment) |
-| `GET /surveys/{survey}/browse?folder=` | — | sync | รูปในโฟลเดอร์ (`raw_images` หรือ `segments/<name>`) พร้อม presigned URL |
-| `POST /surveys/{survey}/upload` | — | sync | อัปโหลดรูปเข้า `raw_images/` (multipart) — สร้าง survey ใหม่ได้ |
-| `POST /surveys/{survey}/ingest` | 2 | sync | EXIF+GPS → manifest.csv → คืนสรุป+warnings |
-| `POST /surveys/{survey}/features?sync_every=&concurrency=` | 3 | **job** | สกัด features (Gemini, resumable, async) → คืน `job_id` |
-| `GET /surveys/{survey}/segments/preview` | 4 | sync | แบ่ง segment เป็น JSON (ยังไม่แตะ S3) — จูน threshold ดูผลที่นี่ |
-| `POST /surveys/{survey}/organize?version=` | 5 | **job** | เขียน segments/ ลง S3 → คืน `job_id` |
-| `GET /surveys/{survey}/summary` | 6 | sync | ตารางสรุป features ต่อ segment เป็น JSON |
-| `POST /surveys/{survey}/run?version=` | 2→5 | **job** | รันทั้ง pipeline → คืน `job_id` |
-| `GET /jobs/{job_id}` | — | sync | poll สถานะ job (`queued`/`running`/`succeeded`/`failed`) |
-
-งานยาว (`features`, `organize`, `run`) ตอบ `job_id` ทันที ไม่ block HTTP — poll ที่ `/jobs/{id}`
-(หน้าเว็บทำให้อัตโนมัติแล้ว; เรียกตรงด้วย curl ก็ได้):
+## Running with Docker
 
 ```bash
-curl -X POST localhost:8000/surveys/walking_path_survey_2026_07/ingest
-JOB=$(curl -sX POST localhost:8000/surveys/walking_path_survey_2026_07/features | jq -r .job_id)
-curl -s localhost:8000/jobs/$JOB          # poll จนกว่า status=succeeded
-curl -s localhost:8000/surveys/walking_path_survey_2026_07/segments/preview | jq
+docker compose up --build
 ```
 
-รันซ้ำได้ปลอดภัย: ใช้ **copy ไม่ใช่ move** (raw_images/ คงเดิม), features สกัดแบบ resumable,
-`organize?version=v2` เขียนลง `segments_v2/` แยกจากของเดิม
+This runs the API alone, with jobs and the cache kept in memory. That is fine for one process, but
+everything is lost when the container restarts, and you can't run more than one worker.
 
-**CORS:** ตั้ง origin ที่อนุญาตผ่าน `.env` → `CORS_ORIGINS` (ค่าเริ่มต้นครอบคลุม
-`http://localhost:3000` อยู่แล้ว) เพิ่ม origin ของ production เมื่อ deploy จริง
+To keep jobs and the cache across restarts, or to run several workers, start Redis as well:
 
-## จูน segmentation (Phase 4)
+```bash
+docker compose --profile redis up --build
+```
 
-ตั้งใน `.env` แล้วดูผลด้วยปุ่ม "ดู preview" (หรือ `GET /segments/preview`) ก่อน organize จริง:
+and set this in `.env`:
 
-| ค่า | ความหมาย | เริ่มต้น |
+```
+REDIS_URL=redis://redis:6379/0
+```
+
+The two go together. If `REDIS_URL` is set but you start without `--profile redis`, the API can't
+reach Redis and `/segment` and `/jobs` return 503.
+
+Redis runs with persistence turned off (`--save ""`, `--appendonly no`) and a 256 MB memory cap, so
+nothing is written to disk. Its port is not published outside the compose network.
+
+The API needs about five seconds after `up` before it accepts requests. Set `API_PORT` to use a
+port other than 8000.
+
+## Using the API
+
+Every endpoint except `/health` needs the `X-API-Key` header.
+
+| Method | Path | |
 |---|---|---|
-| `SHADE_DELTA_THRESHOLD` | ค่าต่างของ rolling-mean shade/sky ที่ถือว่า "เปลี่ยนสภาพ" → ตัด | 0.25 |
-| `SEGMENT_SIGNAL_MIN` | จำนวนสัญญาณ categorical ที่เปลี่ยนพร้อมกันแล้วตัด | 2 |
-| `MIN_SEGMENT_M` | segment สั้นกว่านี้จะรวมกับก่อนหน้า (ยกเว้น landmark) | 20 |
-| `MAX_SEGMENT_M` | ยาวเกินนี้โดยไม่มีจุดตัด → บังคับตัด | 100 |
+| `GET` | `/health` | Status and the Gemini model in use |
+| `POST` | `/segment` | Upload photos for one or more routes. Returns a job id. |
+| `GET` | `/jobs/{job_id}` | Job status, progress and, when done, the result |
+| `POST` | `/segment/from-features` | Re-segment a previous result with new thresholds, without Gemini |
 
-แบ่งละเอียดเกิน → เพิ่ม threshold / `SEGMENT_SIGNAL_MIN`; แบ่งหยาบเกิน → ลดลง
+### Sending photos
 
-**เกณฑ์การแบ่ง (§7.2) — 8 สัญญาณที่ vision สกัดต่อรูป:**
-ความกว้างทางเดิน · boundary (กำแพงทึบ↔เปิด) · shade/canopy · surface · drainage ·
-land use · junction/turn/bridge/canal edge (= ตัดเสมอ) · risk pattern (ร้อน↔น้ำขัง)
+`POST /segment` takes `multipart/form-data`. The field name is the route name, and you repeat it
+once per photo. An optional `<route>.manifest` field carries that route's `manifest.json`.
 
-## Protocol การถ่ายรูป (Phase 1 — กำหนดคุณภาพผลลัพธ์ทั้งหมด)
-
-1. เปิด GPS ก่อนถ่ายทุกครั้ง (EXIF ต้องมีพิกัด)
-2. ถ่ายเป็นระยะสม่ำเสมอ (~ทุก 10–20 ม.) มุมระดับสายตา หันทิศทางเดิน
-3. เจอ landmark (แยก/สะพาน/ปากซอย/ป้ายรถเมล์) → ถ่ายเพิ่มตรงจุดนั้น
-4. เดินทางเดียวไม่ย้อน; ถ้าต้องย้อนให้จบ session เริ่ม survey ใหม่
-5. อัปโหลดเข้า S3 ตรงๆ — **ห้ามส่งผ่าน Line/แชท** (EXIF จะถูก strip)
-
-## Frontend ([web/](web/) — Next.js 16, App Router)
-
-```
-web/src/
-├── app/            layout.tsx (fonts+theme), page.tsx (หน้าเดียว, "use client")
-├── components/     SurveyCard (accordion) · RouteStrip (signature viz) · Gallery ·
-│                   Lightbox · PipelinePanel (6 phase actions) · UploadPanel
-└── lib/            api.ts (fetch client), types.ts (ตรงกับ pydantic schemas ฝั่ง backend)
+```bash
+curl -H "X-API-Key: $API_KEY" 'localhost:8000/segment' \
+  -F 'sukhumvit=@sukhumvit/0001.jpg' \
+  -F 'sukhumvit=@sukhumvit/0002.jpg' \
+  -F 'sukhumvit.manifest=@sukhumvit/manifest.json' \
+  -F 'silom=@silom/0001.jpg' \
+  -F 'silom=@silom/0002.jpg'
 ```
 
-ตั้งค่า backend URL ผ่าน `web/.env.local` → `NEXT_PUBLIC_API_BASE_URL` (ค่าเริ่มต้น
-`http://localhost:8000`) ดีไซน์ธีมเดียวกับที่วางแผนไว้ (สี/ฟอนต์กำหนดใน `globals.css` ผ่าน
-Tailwind v4 `@theme`) — คงพฤติกรรมเดิมทุกอย่าง (accordion ไม่กระโดดหน้า, gallery+lightbox,
-job polling, deep-link ผ่าน URL hash)
+- Route names may contain letters, digits, `_` and `-`, up to 64 characters.
+- Photos can be `.jpg`, `.jpeg`, `.png` or `.webp`. HEIC from iPhones isn't supported yet; convert to JPEG first.
+- The same file name can appear in different routes. Within one route, the second copy is skipped.
+- A file that can't be opened as an image is skipped with a warning; the rest of the route still runs.
+- Each route is handled on its own: its own order, its own distances from 0 m, its own segments. If one
+  route fails (say it has no coordinates), the others still come back.
 
-## หมายเหตุ
+The response is `202` with a job id:
 
-- Vision ใช้ **Google Gemini API** — ตั้งโมเดลใน `.env` (`VISION_MODEL`) ค่าเริ่มต้น `gemini-2.5-flash`;
-  งานที่ต้องการความแม่นสูงลองสลับ `gemini-2.5-pro`
-- Phase 3 **ยิงรูปขนานกันแบบ async** (ไม่รอทีละรูป) — คุมจำนวนด้วย `VISION_CONCURRENCY`
-  (เริ่มต้น 5) หรือ query param `?concurrency=`; เจอ 429 ให้ลดลง, โควตาสูงเพิ่มได้
-- **prompt ตอนสกัด features แก้ได้ง่ายที่ไฟล์เดียว** — [heat_pipeline/prompts/feature_extraction.md](heat_pipeline/prompts/feature_extraction.md)
-  แก้แล้วรัน `features` ใหม่ได้เลย ไม่ต้องแตะโค้ด; หรือชี้ไฟล์ของตัวเองด้วย `VISION_PROMPT_FILE` ใน `.env`
-- รูปย่อเหลือ `VISION_MAX_EDGE_PX` (ค่าเริ่มต้น 1568px) ก่อนส่ง เพื่อคุมค่า token
-- credentials อยู่ใน `.env` — `.gitignore` กันไว้แล้ว ห้าม commit
+```json
+{"job_id": "8fc2f5af7581", "status": "queued", "poll": "/jobs/8fc2f5af7581"}
+```
+
+Photos are resized while the request is being read, so the 202 can take a while for big uploads
+(about nine seconds for 40 photos of 9 MB each). Give your client a generous timeout.
+
+Query parameters, all optional:
+
+| Parameter | Default | |
+|---|---|---|
+| `use_ai` | `true` | `false` skips Gemini and cuts by distance only |
+| `order` | `auto` | How to order photos within a route: `auto`, `upload`, `filename`, `timestamp` |
+| `spacing_m` | | Assumed metres between photos, for routes without coordinates |
+| `shade_delta_threshold`, `segment_signal_min`, `min_segment_m`, `max_segment_m` | from `.env` | Thresholds for this request |
+| `concurrency` | from `.env` | Photos sent to Gemini at once, 1 to 50 |
+| `no_cache` | `false` | `true` ignores cached Gemini answers (new answers are still cached) |
+
+### Getting the result
+
+Poll the job until `status` is `succeeded` or `failed`:
+
+```bash
+curl -H "X-API-Key: $API_KEY" localhost:8000/jobs/8fc2f5af7581
+```
+
+While it runs, `progress` shows how many photos are done, overall and per route:
+
+```json
+{
+  "status": "running",
+  "progress": {"done": 7, "total": 20, "by_route": {"sukhumvit": {"done": 5, "total": 10}, "silom": {"done": 2, "total": 10}}}
+}
+```
+
+When it's done, `result.routes` has one entry per route:
+
+```json
+{
+  "route": "sukhumvit",
+  "status": "ok",
+  "error": null,
+  "n_images": 10,
+  "total_distance_m": 222.39,
+  "order_source": "manifest",
+  "warnings": ["10 images have no GPS in EXIF, using coordinates from manifest.json"],
+  "failed_images": [],
+  "n_cache_hits": 0,
+  "images": [
+    {"seq": 1, "filename": "0001.jpg", "lat": 13.7004, "lon": 100.5, "gps_source": "manifest_json",
+     "cum_distance_m": 0.0, "features": {"shade_ratio_visible": 0.6, "landmark_detected": "none", "...": "..."}}
+  ],
+  "segments": [
+    {"name": "segment_01_shaded_treeline", "n_images": 4, "length_m": 133.4,
+     "filenames": ["0001.jpg", "0002.jpg", "0003.jpg", "0004.jpg"],
+     "start_reason": "survey start", "end_reason": "landmark: intersection",
+     "avg": {"shade_ratio_visible": 0.65, "sky_view_factor_proxy": 0.3, "greenery_level": 0.5},
+     "mode": {"surface_type": "concrete", "path_width_class": "medium", "...": "..."},
+     "reason_text": "..."}
+  ],
+  "log": ["[cut] before 0005.jpg: LANDMARK=intersection (len 133.4m)"]
+}
+```
+
+`warnings` and `log` are written in Thai by the service; the example above is translated.
+
+- With `use_ai=true`, `images` only lists photos that Gemini described. The ones it couldn't are in
+  `failed_images` with the reason.
+- `n_images` counts the route's photos that could be opened. Files that aren't readable images are
+  skipped when they're uploaded and mentioned in `warnings`.
+- A route with `status: "failed"` has the reason in `error` and no segments.
+
+Results are kept for 15 minutes after the job last changed (`JOB_TTL_S`).
+
+### Re-segmenting without Gemini
+
+Thresholds usually need tuning for a new area. Instead of uploading again, send the `routes` from a
+result back with different thresholds. This is instant and free:
+
+```bash
+curl -s -H "X-API-Key: $API_KEY" localhost:8000/jobs/8fc2f5af7581 \
+  | jq '{params: {min_segment_m: 10}, routes: .result.routes}' \
+  | curl -s -H "X-API-Key: $API_KEY" -H 'Content-Type: application/json' \
+      -X POST localhost:8000/segment/from-features -d @-
+```
+
+The response has the same shape as `result`.
+
+### Errors
+
+| Status | When |
+|---|---|
+| 400 | No photos in the request, or a route name with characters that aren't allowed |
+| 401 | Missing or wrong `X-API-Key` |
+| 404 | Unknown job, or it expired |
+| 411 | No `Content-Length` header |
+| 413 | Too many photos or routes, a photo over `MAX_IMAGE_MB`, or a request over `MAX_REQUEST_MB` |
+| 422 | Invalid thresholds or query parameters |
+| 429 | `MAX_QUEUED_JOBS` jobs are already queued or running. Retry after the `Retry-After` header. |
+| 503 | Redis is set in `REDIS_URL` but can't be reached |
+
+## How it works
+
+### Order of photos
+
+Distances are measured between consecutive photos, so the order matters. With `order=auto` the
+service uses the first of these that covers every photo in the route:
+
+1. The order in `<route>.manifest` (the array order, or `seq` if the records have it)
+2. The time the photo was taken, from EXIF, if every photo has one and no two are the same
+3. The file name, sorted the way people sort (`2.jpg` before `10.jpg`)
+
+`order=upload` keeps the order you sent the files in. `order=filename` and `order=timestamp` force
+one source. Month-level dates (from a manifest or a file name) are never used for ordering, because
+every photo in a route usually has the same one.
+
+The result tells you which source was used in `order_source`, and each photo's position in `seq`.
+
+### Where each photo was taken
+
+For each photo, the coordinates come from the first of:
+
+1. GPS in the photo's EXIF
+2. `lat` and `lng` in `<route>.manifest`: `[{"file": "0001.jpg", "lat": 13.7, "lng": 100.5, "date": "2025-12"}]`
+3. The file name, if it looks like `0001_2025-12_13.749199_100.531266_h188.jpg` (sequence, month, lat, lon, heading)
+
+Photos with no coordinates are placed between their neighbours. A route needs at least two photos
+with real coordinates; otherwise it fails, because every distance would be zero. If you know roughly
+how far apart the photos were taken, pass `spacing_m` and the service uses that instead.
+
+### Where segments are cut
+
+The service walks the route photo by photo and starts a new segment when:
+
+- **A landmark appears**: an intersection, turn, bridge, alley entrance, bus stop or canal edge. Several
+  photos in a row of the same landmark count as one.
+- **The surroundings change**: shade or sky view differs from the average of the previous three
+  photos by `SHADE_DELTA_THRESHOLD` or more, or at least `SEGMENT_SIGNAL_MIN` of path width, boundary,
+  surface, drainage, land use and risk pattern change at once.
+- **The segment gets too long**: `MAX_SEGMENT_M` without any other cut.
+
+A cut for a landmark or a change is skipped if the current segment is shorter than `MIN_SEGMENT_M`,
+so noisy labels don't produce one-photo segments.
+
+Segments are named after what stands out: the landmark if there is one, otherwise
+`flood_prone`, `shaded_treeline`, `open_exposed`, `market`, `narrow_alley`, or the main surface type.
+With `use_ai=false` they are named `by_distance`.
+
+## Tuning
+
+Start with the defaults, look at the result, and adjust with `/segment/from-features`:
+
+- Too many small segments: raise `shade_delta_threshold`, `segment_signal_min` or `min_segment_m`.
+- Segments too long: lower them, or lower `max_segment_m`.
+
+Once you're happy, put the values in `.env` so they become the defaults.
+
+If the features themselves look wrong (shade values that don't match the photo, for instance), edit
+the prompt in [heat_pipeline/prompts/feature_extraction.md](heat_pipeline/prompts/feature_extraction.md).
+No code change is needed. Changing the prompt also invalidates cached answers. `VISION_PROMPT_FILE`
+can point to a prompt file of your own.
+
+## Taking the photos
+
+The result can only be as good as the photos.
+
+1. Turn on location before you start, so the photos carry GPS.
+2. Take a photo every 10 to 20 metres, at eye level, facing the direction you walk.
+3. Take an extra photo at every landmark: junctions, bridges, alley entrances, bus stops.
+4. Walk one way. If you need to turn back, finish the route and start a new one.
+5. Send the original files. Chat apps like LINE strip the GPS from photos.
+
+## Development
+
+```bash
+uv run pytest
+```
+
+Tests use a fake Gemini client, so they need no key. Two tests run against a real Redis only when
+`REDIS_URL` is set; CI runs them with a Redis service. GitHub Actions runs the whole suite on every
+pull request to `develop` and `main`.
+
+```
+heat_pipeline/
+├── config.py        settings from .env
+├── models/          domain types (ImageRecord, Segment, SegmentParams) and API schemas
+├── repositories/    job store and feature cache, each with a memory and a Redis backend
+├── services/        ingest, vision (Gemini), segmentation, analysis (ties them together), jobs
+├── prompts/         the Gemini prompt
+└── api/             FastAPI app, routes, API key check
+```
+
+The API layer only parses requests and formats responses; the logic lives in `services/`.
+
+### Limits worth knowing
+
+- With the memory backend, run a single worker. Jobs and the cache disappear on restart.
+- `MAX_QUEUED_JOBS` is counted per process.
+- While parsing an upload, the web framework spools files over 1 MB to a temporary file and deletes
+  it straight after. Nothing else touches the disk.

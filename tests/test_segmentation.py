@@ -1,47 +1,44 @@
-import pandas as pd
 import pytest
 
 from heat_pipeline.config import CONFIG
-from heat_pipeline.models import SegmentParams
+from heat_pipeline.models import ImageRecord, SegmentParams
 from heat_pipeline.services.segmentation_service import segment
 
 
 def _route(distances, landmarks=None):
     landmarks = landmarks or {}
-    return pd.DataFrame(
-        {
-            "filename": [f"{i:04d}.jpg" for i in range(len(distances))],
-            "cum_distance_m": distances,
-            "landmark_detected": [landmarks.get(i, "none") for i in range(len(distances))],
-        }
-    )
+    return [
+        ImageRecord(seq=i + 1, filename=f"{i:04d}.jpg", cum_distance_m=d,
+                    features={"landmark_detected": landmarks.get(i, "none")})
+        for i, d in enumerate(distances)
+    ]
 
 
 def test_forced_cut_at_max_length():
-    df = _route([i * 15.0 for i in range(20)])  # 0 → 285 m
+    images = _route([i * 15.0 for i in range(20)])  # 0 → 285 m
 
-    segments, _ = segment(df)
+    segments, _ = segment(images)
 
     assert len(segments) > 1
-    assert sum(len(s.rows) for s in segments) == len(df)
+    assert sum(len(s.rows) for s in segments) == len(images)
     for s in segments[:-1]:
         assert s.end_reason == "max length reached"
         assert s.length_m < 100 + 15  # ตัดทันทีที่ยาวถึง 100 m
 
 
 def test_landmark_cut_skipped_below_min_length():
-    df = _route([0, 5, 10, 15], landmarks={2: "intersection"})  # landmark ที่ 10 m < 20 m
+    images = _route([0, 5, 10, 15], landmarks={2: "intersection"})  # landmark ที่ 10 m < 20 m
 
-    segments, log = segment(df)
+    segments, log = segment(images)
 
     assert len(segments) == 1
     assert any(line.startswith("[skip]") for line in log)
 
 
 def test_landmark_cut_after_min_length():
-    df = _route([0, 10, 20, 30, 40], landmarks={3: "intersection"})  # landmark ที่ 30 m
+    images = _route([0, 10, 20, 30, 40], landmarks={3: "intersection"})  # landmark ที่ 30 m
 
-    segments, _ = segment(df)
+    segments, _ = segment(images)
 
     assert len(segments) == 2
     assert segments[0].end_reason == "landmark: intersection"
@@ -49,28 +46,28 @@ def test_landmark_cut_after_min_length():
 
 
 def test_default_params_match_no_params():
-    df = _route([i * 15.0 for i in range(20)], landmarks={5: "bridge"})
+    images = _route([i * 15.0 for i in range(20)], landmarks={5: "bridge"})
 
-    default, _ = segment(df)
-    explicit, _ = segment(df, SegmentParams.from_config())
+    default, _ = segment(images)
+    explicit, _ = segment(images, SegmentParams.from_config())
 
     assert [s.filenames for s in default] == [s.filenames for s in explicit]
 
 
 def test_different_params_change_result():
-    df = _route([i * 15.0 for i in range(20)])  # 0 → 285 m
+    images = _route([i * 15.0 for i in range(20)])  # 0 → 285 m
 
-    default, _ = segment(df)
-    shorter, _ = segment(df, SegmentParams.from_config().with_overrides(max_segment_m=50))
+    default, _ = segment(images)
+    shorter, _ = segment(images, SegmentParams.from_config().with_overrides(max_segment_m=50))
 
     assert len(shorter) > len(default)
     assert all(s.length_m < 50 + 15 for s in shorter)
 
 
 def test_lower_min_length_allows_early_landmark_cut():
-    df = _route([0, 5, 10, 15], landmarks={2: "intersection"})  # landmark ที่ 10 m
+    images = _route([0, 5, 10, 15], landmarks={2: "intersection"})  # landmark ที่ 10 m
 
-    segments, _ = segment(df, SegmentParams.from_config().with_overrides(min_segment_m=5))
+    segments, _ = segment(images, SegmentParams.from_config().with_overrides(min_segment_m=5))
 
     assert len(segments) == 2
 

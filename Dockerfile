@@ -14,5 +14,8 @@ RUN uv sync --frozen --no-dev --no-install-project
 COPY heat_pipeline ./heat_pipeline
 RUN uv sync --frozen --no-dev
 
+# เรียกจาก .venv ตรงๆ — `uv run` จะ sync dev dependencies (pytest) ตอน container start และต้องต่อเน็ต
+ENV PATH="/app/.venv/bin:$PATH"
+
 EXPOSE 8000
-CMD ["uv", "run", "heat-api"]
+CMD ["heat-api"]

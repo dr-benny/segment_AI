@@ -3,10 +3,10 @@ import json
 from collections import Counter
 from types import SimpleNamespace
 
-import pandas as pd
 import pytest
 
 from heat_pipeline import repositories
+from heat_pipeline.models import ImageRecord
 from heat_pipeline.repositories import InMemoryFeatureCache
 from heat_pipeline.services import vision_service as vision
 
@@ -170,12 +170,11 @@ def test_missing_api_key_raises_runtime_error(images, monkeypatch):
         vision.extract_all(images, system_prompt="test prompt")
 
 
-def test_merge_drops_failed_images_and_keeps_order_and_attrs():
-    df = pd.DataFrame({"filename": ["0001.jpg", "0002.jpg", "0003.jpg"], "seq": [1, 2, 3]})
-    df.attrs["order_source"] = "filename"
+def test_merge_drops_failed_images_and_keeps_order():
+    images = [ImageRecord(seq=i, filename=f"000{i}.jpg") for i in (1, 2, 3)]
 
-    out = vision.merge(df, {"0003.jpg": FEAT, "0001.jpg": FEAT})
+    out = vision.merge(images, {"0003.jpg": FEAT, "0001.jpg": FEAT})
 
-    assert list(out["filename"]) == ["0001.jpg", "0003.jpg"]
-    assert out["shade_ratio_visible"].tolist() == [0.5, 0.5]
-    assert out.attrs["order_source"] == "filename"
+    assert [img.filename for img in out] == ["0001.jpg", "0003.jpg"]
+    assert [img.get("shade_ratio_visible") for img in out] == [0.5, 0.5]
+    assert images[0].features is None  # ไม่แก้ของเดิม

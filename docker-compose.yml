@@ -7,4 +7,24 @@ services:
       - "${API_PORT:-8000}:8000"
     env_file:
       - .env
+    depends_on:
+      # มีผลเฉพาะตอนเปิด profile redis — ไม่เปิดก็สตาร์ทได้ (ใช้ backend แบบ memory)
+      redis:
+        condition: service_healthy
+        required: false
+    restart: unless-stopped
+
+  # Redis (ไม่บังคับ): docker compose --profile redis up --build
+  # แล้วตั้ง REDIS_URL=redis://redis:6379/0 ใน .env — job store + feature cache จะใช้ร่วมกันทุก worker
+  redis:
+    image: redis:7-alpine
+    profiles: [redis]
+    # in-memory ล้วน ไม่ลง disk (ไม่มี RDB snapshot / AOF) — เต็มแล้วไล่ key ที่ไม่ได้ใช้นานที่สุดออก
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    # ไม่ map port ออก host — เข้าถึงได้แค่ใน docker network ของ compose นี้
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 10
     restart: unless-stopped

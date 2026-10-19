@@ -18,6 +18,14 @@ def _i(name: str, default: int) -> int:
     return int(os.getenv(name, default))
 
 
+def _b(name: str) -> bool:
+    return os.getenv(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _list(name: str) -> tuple[str, ...]:
+    return tuple(v.strip() for v in os.getenv(name, "").split(",") if v.strip())
+
+
 @dataclass(frozen=True)
 class Config:
     vision_model: str = os.getenv("VISION_MODEL", "gemini-2.5-flash")
@@ -50,6 +58,16 @@ class Config:
     # จำกัดขนาด request ของ POST /segment (รวมทุก route) — เกิน = 413
     max_images: int = _i("MAX_IMAGES", 500)
     max_routes: int = _i("MAX_ROUTES", 50)
+    # ขนาดสูงสุดต่อไฟล์รูป และต่อ request ทั้งก้อน (MB) — เกิน = 413
+    max_image_mb: float = _f("MAX_IMAGE_MB", 20)
+    max_request_mb: float = _f("MAX_REQUEST_MB", 1024)
+    # job ที่รอคิว + กำลังรันพร้อมกันได้ใน process นี้ — เต็ม = 429 (แต่ละ job ถือรูปที่ย่อแล้วไว้ใน RAM)
+    max_queued_jobs: int = _i("MAX_QUEUED_JOBS", 4)
+
+    # key ที่ client ต้องส่งใน header X-API-Key (คั่นด้วย comma — มีหลาย key ไว้หมุนเปลี่ยนได้โดยไม่ต้องหยุดระบบ)
+    api_keys: tuple[str, ...] = _list("API_KEYS")
+    # true = ปิดการตรวจ key (ใช้ตอน dev เท่านั้น) — ไม่ตั้ง API_KEYS และไม่ตั้งค่านี้ = server ไม่ยอมสตาร์ท
+    auth_disabled: bool = _b("AUTH_DISABLED")
 
 
 CONFIG = Config()

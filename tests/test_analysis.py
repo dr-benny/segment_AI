@@ -53,9 +53,13 @@ def make_route(jpeg_bytes):
         # สีห่างกันพอให้ JPEG ไม่ออกมาเป็น bytes เดียวกัน (ไม่งั้นถูก dedupe เป็นรูปเดียว)
         images = [(f"{i:04d}.jpg", jpeg_bytes(color=(shade, i * 15, 0))) for i in range(1, n + 1)]
         manifest = [{"file": f"{i:04d}.jpg", "lat": lat0 + i * 0.0002, "lng": 100.5} for i in range(1, n + 1)]
-        return RouteInput(name, images, json.dumps(manifest))
+        return RouteInput(name, prepared(images), json.dumps(manifest))
 
     return make
+
+
+def prepared(images):
+    return [analysis.prepare_upload(name, data) for name, data in images]
 
 
 def by_route(result):
@@ -86,7 +90,7 @@ def test_no_segment_spans_two_routes(make_route, gemini):
 
 
 def test_failed_route_does_not_affect_others(make_route, gemini, jpeg_bytes):
-    no_gps = RouteInput("no_gps", [(f"{i}.jpg", jpeg_bytes(color=(99, i, 0))) for i in range(5)])
+    no_gps = RouteInput("no_gps", prepared([(f"{i}.jpg", jpeg_bytes(color=(99, i * 40, 0))) for i in range(5)]))
 
     routes = by_route(analysis.analyze([no_gps, make_route("ok", 5, 13.70)]))
 
@@ -129,7 +133,7 @@ def test_use_ai_false_works_without_gemini(make_route, monkeypatch):
 
 def test_failed_image_is_listed_and_left_out(make_route, monkeypatch):
     route = make_route("a", 6, 13.70)
-    bad = vision.prepare_image(route.images[2][1])[1]
+    bad = route.images[2].resized
     monkeypatch.setattr(vision, "_client", lambda: FakeGemini(fail={bad}))
     monkeypatch.setattr(vision, "_extract_one_async", _no_retry(vision._extract_one_async))
 
@@ -143,7 +147,7 @@ def test_failed_image_is_listed_and_left_out(make_route, monkeypatch):
 
 def test_all_images_failing_marks_route_failed(make_route, monkeypatch):
     route = make_route("a", 3, 13.70)
-    every = {vision.prepare_image(data)[1] for _, data in route.images}
+    every = {img.resized for img in route.images}
     monkeypatch.setattr(vision, "_client", lambda: FakeGemini(fail=every))
     monkeypatch.setattr(vision, "_extract_one_async", _no_retry(vision._extract_one_async))
 

@@ -23,9 +23,18 @@ ProgressFn = Callable[[str, int, int], None]
 # เขียน progress ลง store ไม่ถี่กว่านี้ (วินาที) — กันยิง Redis ทุกรูป; route ที่ทำครบเขียนทันทีเสมอ
 PROGRESS_INTERVAL_S = 1.0
 
+# ให้ client ลองใหม่หลังจากนี้ (วินาที) เมื่อคิวเต็ม
+RETRY_AFTER_S = 30
+
 _executor = ThreadPoolExecutor(max_workers=CONFIG.job_workers)
+_active = 0  # job ที่รอคิว + กำลังรันใน process นี้
+_active_lock = threading.Lock()
 _progress: dict[str, _Progress] = {}
 _progress_lock = threading.Lock()
+
+
+class JobQueueFull(RuntimeError):
+    """มี job รอคิว/กำลังรันครบ MAX_QUEUED_JOBS แล้ว — ชั้น API แปลงเป็น 429."""
 
 
 def _now() -> str:
@@ -72,7 +81,13 @@ def submit(kind: str, fn: Callable[[ProgressFn], Any]) -> dict:
     """คิวงาน background → คืน record job (status=queued).
 
     fn ได้รับ progress callback `(route, done, total)` — เรียกได้บ่อยเท่าที่ต้องการ (throttle ให้เอง).
+    คิวเต็ม (MAX_QUEUED_JOBS) → JobQueueFull — ไม่รับงานเพิ่มดีกว่ารับแล้ว RAM เต็ม.
     """
+    global _active
+    with _active_lock:
+        if _active >= CONFIG.max_queued_jobs:
+            raise JobQueueFull(f"มี job รอคิว/กำลังรันอยู่ {_active} งานแล้ว (สูงสุด {CONFIG.max_queued_jobs}) — ลองใหม่ภายหลัง")
+        _active += 1
     job_id = uuid.uuid4().hex[:12]
     job = {
         "job_id": job_id, "kind": kind, "status": "queued",
@@ -81,7 +96,11 @@ def submit(kind: str, fn: Callable[[ProgressFn], Any]) -> dict:
         "result": None, "error": None,
     }
     store = get_job_store()
-    store.put(job)
+    try:
+        store.put(job)
+    except Exception:
+        _release()
+        raise
     progress = _Progress(job_id)
     with _progress_lock:
         _progress[job_id] = progress
@@ -100,9 +119,16 @@ def submit(kind: str, fn: Callable[[ProgressFn], Any]) -> dict:
         finally:
             with _progress_lock:
                 _progress.pop(job_id, None)
+            _release()
 
     _executor.submit(task)
     return job
+
+
+def _release() -> None:
+    global _active
+    with _active_lock:
+        _active -= 1
 
 
 def get(job_id: str) -> dict | None:

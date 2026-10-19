@@ -21,12 +21,32 @@ _IMAGE_FIELDS = {"seq", "filename", "timestamp", "ts_precision", "lat", "lon",
                  "gps_source", "gps_interpolated", "cum_distance_m", "time_gap_s", "features"}
 
 
+@dataclass(frozen=True)
+class PreparedImage:
+    """รูปที่เตรียมไว้ตอนรับ request — เก็บแค่ EXIF + hash ของต้นฉบับ + รูปที่ย่อแล้ว (ไม่ถือ bytes ต้นฉบับไว้)."""
+
+    filename: str
+    exif: dict  # {"timestamp", "lat", "lon"} จาก ingest_service.read_exif
+    sha256: str  # ของรูปต้นฉบับ (ใช้เป็น cache key)
+    resized: bytes  # JPEG ด้านยาวไม่เกิน VISION_MAX_EDGE_PX
+
+
+def prepare_upload(filename: str, data: bytes) -> PreparedImage:
+    """bytes ต้นฉบับ → PreparedImage (อ่าน EXIF + ย่อรูป). รูปเปิดไม่ได้ → raise (ชั้นที่เรียกเปลี่ยนเป็น warning).
+
+    เป็นงาน CPU ของ PIL — ชั้น API เรียกใน thread pool ไม่ใช่บน event loop.
+    """
+    exif = ingest_service.read_exif(data)
+    sha256, resized = vision.prepare_image(data)
+    return PreparedImage(filename, exif, sha256, resized)
+
+
 @dataclass
 class RouteInput:
-    """รูปของ route หนึ่งตามลำดับที่ client ส่งมา (bytes ต้นฉบับ) + manifest.json ถ้ามี."""
+    """รูปของ route หนึ่งตามลำดับที่ client ส่งมา (เตรียมแล้ว) + manifest.json ถ้ามี."""
 
     name: str
-    images: list[tuple[str, bytes]]
+    images: list[PreparedImage]
     manifest_raw: str | None = None
     warnings: list[str] = field(default_factory=list)
 
@@ -132,7 +152,9 @@ def analyze(
     for route in routes:
         try:
             manifest = ingest_service.parse_source_manifest(route.manifest_raw)
-            manifest_out = ingest_service.build_manifest(route.images, manifest, order=order, spacing_m=spacing_m)
+            manifest_out = ingest_service.build_manifest(
+                [(img.filename, img.exif) for img in route.images], manifest, order=order, spacing_m=spacing_m
+            )
             ingested[route.name] = (manifest_out, route.warnings + ingest_service.validate(manifest_out))
         except Exception as e:  # noqa: BLE001 — error ของ route เดียวต้องไม่ล้ม job
             results[route.name] = _failed_route(route.name, str(e), len(route.images), list(route.warnings))
@@ -142,15 +164,12 @@ def analyze(
     failed: dict[tuple[str, str], str] = {}
     cached: set[tuple[str, str]] = set()
     if use_ai and ingested:
-        prepared: dict[tuple[str, str], tuple[str, bytes]] = {}
-        for route in routes:
-            if route.name not in ingested:
-                continue
-            for filename, data in route.images:
-                try:
-                    prepared[(route.name, filename)] = vision.prepare_image(data)
-                except Exception as e:  # noqa: BLE001 — รูปเสีย: นับเป็นรูปที่สกัดไม่สำเร็จ
-                    failed[(route.name, filename)] = f"อ่านรูปไม่ได้: {e}"
+        prepared = {
+            (route.name, img.filename): (img.sha256, img.resized)
+            for route in routes
+            if route.name in ingested
+            for img in route.images
+        }
         if prepared:
             features, vision_failed, cached = vision.extract_all(prepared, concurrency, on_progress, use_cache)
             failed.update(vision_failed)

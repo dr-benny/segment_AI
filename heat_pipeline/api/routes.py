@@ -5,11 +5,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from pathlib import PurePosixPath
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -18,6 +20,7 @@ from ..models import SegmentParams, schemas
 from ..repositories import JobStoreUnavailable
 from ..services import analysis_service, jobs
 from ..services.analysis_service import RouteInput
+from ..services.jobs import JobQueueFull
 from .security import require_api_key
 
 # /health เปิดให้เรียกได้เสมอ (load balancer / uptime check) — ที่เหลือต้องมี API key
@@ -28,6 +31,9 @@ _ROUTE_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _MANIFEST_SUFFIX = ".manifest"
 # PIL เปิดได้ทั้งหมด (HEIC ต้องมี plugin เพิ่ม จึงไม่รับ)
 _IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
+# อ่าน EXIF + ย่อรูปทีละชุด ใน thread pool — RAM มีรูปต้นฉบับค้างพร้อมกันไม่เกินเท่านี้
+_PREPARE_BATCH = 8
+_MB = 1024 * 1024
 
 
 def _params(**overrides: float | int | None) -> SegmentParams:
@@ -50,11 +56,39 @@ def _too_large(detail: str) -> HTTPException:
     return HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail=detail)
 
 
+def _check_content_length(request: Request) -> None:
+    """เช็คขนาด request ก่อนอ่าน body — ไม่มี Content-Length → 411, ใหญ่เกิน MAX_REQUEST_MB → 413."""
+    raw = request.headers.get("content-length")
+    if raw is None:
+        raise HTTPException(status_code=status.HTTP_411_LENGTH_REQUIRED, detail="ต้องมี header Content-Length")
+    try:
+        length = int(raw)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail="Content-Length ไม่ใช่ตัวเลข") from e
+    if length > CONFIG.max_request_mb * _MB:
+        raise _too_large(f"request ใหญ่เกิน {CONFIG.max_request_mb:g} MB ({length / _MB:.1f} MB)")
+
+
+async def _prepare_batch(batch: list[tuple[RouteInput, str, bytes]]) -> None:
+    """อ่าน EXIF + ย่อรูปของชุดนี้พร้อมกันใน thread pool → ต่อท้าย route ตามลำดับเดิม; รูปเปิดไม่ได้ = warning."""
+    results = await asyncio.gather(
+        *(run_in_threadpool(analysis_service.prepare_upload, filename, data) for _, filename, data in batch),
+        return_exceptions=True,
+    )
+    for (route, filename, _), result in zip(batch, results):
+        if isinstance(result, Exception):
+            route.warnings.append(f"ข้าม {filename}: อ่านรูปไม่ได้ ({result})")
+        else:
+            route.images.append(result)
+    batch.clear()
+
+
 async def _read_routes(request: Request) -> tuple[list[RouteInput], list[str]]:
     """multipart → [RouteInput] ตามลำดับที่ route ปรากฏ + คำเตือนระดับ job.
 
     field `<route>` = รูป (ส่งซ้ำได้หลายครั้ง), `<route>.manifest` = manifest.json ของ route นั้น.
-    อ่านไฟล์เป็น bytes แล้วปิดทันที — ลำดับรูปใน RouteInput = ลำดับที่ client ส่ง (ใช้กับ order=upload).
+    อ่านไฟล์เป็น bytes แล้วปิดทันที, อ่าน EXIF + ย่อรูปเป็นชุดๆ แล้วทิ้ง bytes ต้นฉบับ — RouteInput ถือแค่รูปที่ย่อแล้ว.
+    ลำดับรูปใน RouteInput = ลำดับที่ client ส่ง (ใช้กับ order=upload).
     """
     try:
         form = await request.form(
@@ -68,6 +102,8 @@ async def _read_routes(request: Request) -> tuple[list[RouteInput], list[str]]:
     routes: dict[str, RouteInput] = {}
     manifests: dict[str, str] = {}
     job_warnings: list[str] = []
+    seen: dict[str, set[str]] = {}
+    batch: list[tuple[RouteInput, str, bytes]] = []
     n_images = 0
     try:
         for field, value in form.multi_items():
@@ -94,17 +130,25 @@ async def _read_routes(request: Request) -> tuple[list[RouteInput], list[str]]:
                 if len(routes) >= CONFIG.max_routes:
                     raise _too_large(f"รับได้ไม่เกิน {CONFIG.max_routes} route ต่อ request")
                 route = routes[name] = RouteInput(name, [])
+                seen[name] = set()
             filename = PurePosixPath((value.filename or "").replace("\\", "/")).name
             if not filename.lower().endswith(_IMAGE_EXTS):
                 route.warnings.append(f"ข้าม {filename or '(ไม่มีชื่อไฟล์)'}: ไม่ใช่ไฟล์รูป ({', '.join(_IMAGE_EXTS)})")
                 continue
-            if any(existing == filename for existing, _ in route.images):
+            if filename in seen[name]:
                 route.warnings.append(f"ข้าม {filename}: ชื่อไฟล์ซ้ำใน route เดียวกัน (ใช้ไฟล์แรก)")
                 continue
+            if len(data) > CONFIG.max_image_mb * _MB:
+                raise _too_large(f"{name}/{filename} ใหญ่เกิน {CONFIG.max_image_mb:g} MB ({len(data) / _MB:.1f} MB)")
             n_images += 1
             if n_images > CONFIG.max_images:
                 raise _too_large(f"รับได้ไม่เกิน {CONFIG.max_images} รูปต่อ request (รวมทุก route)")
-            route.images.append((filename, data))
+            seen[name].add(filename)
+            batch.append((route, filename, data))
+            del data
+            if len(batch) >= _PREPARE_BATCH:
+                await _prepare_batch(batch)
+        await _prepare_batch(batch)
     finally:
         await form.close()
 
@@ -199,6 +243,7 @@ async def segment(
         min_segment_m=min_segment_m,
         max_segment_m=max_segment_m,
     )
+    _check_content_length(request)
     routes, job_warnings = await _read_routes(request)
 
     def work(progress: jobs.ProgressFn) -> dict:
@@ -216,6 +261,10 @@ async def segment(
 
     try:
         job = jobs.submit("segment", work)
+    except JobQueueFull as e:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(e), headers={"Retry-After": str(jobs.RETRY_AFTER_S)}
+        ) from e
     except JobStoreUnavailable as e:
         raise HTTPException(status_code=503, detail=str(e)) from e
     return schemas.JobRef(job_id=job["job_id"], status=job["status"], poll=f"/jobs/{job['job_id']}")

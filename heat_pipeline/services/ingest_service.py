@@ -173,12 +173,13 @@ def _order(rows: list[dict], order: str) -> tuple[list[dict], str]:
 
 
 def build_manifest(
-    images: list[tuple[str, bytes]],
+    images: list[tuple[str, dict]],
     source_manifest: dict[str, dict] | None = None,
     order: str = "auto",
     spacing_m: float | None = None,
 ) -> RouteManifest:
-    """images = [(filename, bytes)] ของ route เดียว ตามลำดับที่ client ส่งมา; source_manifest = ผลจาก
+    """images = [(filename, exif)] ของ route เดียว ตามลำดับที่ client ส่งมา — exif = ผลจาก read_exif() ที่อ่านไว้
+    ตอนรับรูป (ไม่ต้องถือ bytes ต้นฉบับไว้); source_manifest = ผลจาก
     parse_source_manifest(); order = auto|upload|filename|timestamp (ดู `_order`).
 
     spacing_m: ระยะสมมติต่อรูป (เมตร) ใช้เฉพาะ route ที่มีรูปที่มีพิกัดจริงไม่ถึง 2 รูป —
@@ -193,8 +194,8 @@ def build_manifest(
     source_manifest = source_manifest or {}
 
     rows = []
-    for upload_index, (filename, data) in enumerate(images):
-        exif = read_exif(data)
+    for upload_index, (filename, exif_in) in enumerate(images):
+        exif = dict(exif_in)
         ts_precision = "second" if exif["timestamp"] is not None else None
         # แยก order ออกก่อน — entry ที่เหลือใช้เป็น fallback พิกัด/เวลา
         from_manifest = dict(source_manifest.get(filename, {}))

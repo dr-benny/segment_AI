@@ -16,6 +16,7 @@ from typing import Any, Callable
 
 from ..config import CONFIG
 from ..repositories import get_job_store
+from . import callback_service
 
 # progress callback ที่ส่งให้งาน: (route, done, total)
 ProgressFn = Callable[[str, int, int], None]
@@ -77,11 +78,12 @@ def update_progress(job_id: str, route: str, done: int, total: int) -> None:
         progress.update(route, done, total)
 
 
-def submit(kind: str, fn: Callable[[ProgressFn], Any]) -> dict:
+def submit(kind: str, fn: Callable[[ProgressFn], Any], callback_url: str | None = None) -> dict:
     """คิวงาน background → คืน record job (status=queued).
 
     fn ได้รับ progress callback `(route, done, total)` — เรียกได้บ่อยเท่าที่ต้องการ (throttle ให้เอง).
     คิวเต็ม (MAX_QUEUED_JOBS) → JobQueueFull — ไม่รับงานเพิ่มดีกว่ารับแล้ว RAM เต็ม.
+    callback_url (ตรวจแล้วที่ชั้น API) ถูกยิง POST เมื่อ job จบ (succeeded/failed) — ไม่ส่ง result ไปด้วย.
     """
     global _active
     with _active_lock:
@@ -93,7 +95,7 @@ def submit(kind: str, fn: Callable[[ProgressFn], Any]) -> dict:
         "job_id": job_id, "kind": kind, "status": "queued",
         "created_at": _now(), "finished_at": None,
         "progress": {"done": 0, "total": 0, "by_route": {}},
-        "result": None, "error": None,
+        "result": None, "error": None, "callback_url": callback_url,
     }
     store = get_job_store()
     try:
@@ -108,13 +110,21 @@ def submit(kind: str, fn: Callable[[ProgressFn], Any]) -> dict:
     def report(route: str, done: int, total: int) -> None:
         update_progress(job_id, route, done, total)
 
+    def notify(final_status: str) -> None:
+        if callback_url:
+            threading.Thread(
+                target=callback_service.send_callback, args=(callback_url, job_id, final_status), daemon=True
+            ).start()
+
     def task() -> None:
         store.update(job_id, status="running")
         try:
             result = fn(report)
             store.update(job_id, status="succeeded", result=result, progress=progress.snapshot(), finished_at=_now())
+            notify("succeeded")
         except Exception as e:  # noqa: BLE001 — เก็บ error ลง job ไม่ให้ service ล่ม
             store.update(job_id, status="failed", error=str(e), progress=progress.snapshot(), finished_at=_now())
+            notify("failed")
             traceback.print_exc()
         finally:
             with _progress_lock:

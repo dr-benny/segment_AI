@@ -65,6 +65,7 @@ you are most likely to change:
 | `MAX_IMAGES`, `MAX_ROUTES` | `500`, `50` | Per request. |
 | `MAX_IMAGE_MB`, `MAX_REQUEST_MB` | `20`, `1024` | Per file and per request. |
 | `MAX_QUEUED_JOBS` | `4` | Jobs waiting or running at once. More than that gets a 429. |
+| `CALLBACK_SECRET`, `CALLBACK_ALLOWED_HOSTS` | (none), (none) | Needed to accept `callback_url`. See [Callback](#callback). |
 
 To generate an API key:
 
@@ -157,6 +158,38 @@ Query parameters, all optional:
 | `shade_delta_threshold`, `segment_signal_min`, `min_segment_m`, `max_segment_m` | from `.env` | Thresholds for this request |
 | `concurrency` | from `.env` | Photos sent to Gemini at once, 1 to 50 |
 | `no_cache` | `false` | `true` ignores cached Gemini answers (new answers are still cached) |
+| `callback_url` | | Get notified when the job ends — see [Callback](#callback) |
+
+### Callback
+
+Instead of polling, pass `callback_url` and the API calls it once the job reaches `succeeded` or
+`failed`:
+
+```bash
+curl -H "X-API-Key: $API_KEY" \
+  'localhost:8000/segment?callback_url=https://dashboard.example.com/api/segments/callback' \
+  -F 'sukhumvit=@sukhumvit/0001.jpg'
+```
+
+- The host of `callback_url` must be listed in the server's `CALLBACK_ALLOWED_HOSTS` (comma-separated,
+  no scheme/port). An unlisted host gets a `422` immediately — the job is never created. Without
+  `CALLBACK_ALLOWED_HOSTS` set, no `callback_url` is accepted at all, and requests without one behave
+  exactly as before.
+- When the job ends, the API sends:
+
+  ```http
+  POST <callback_url>
+  X-Callback-Secret: <CALLBACK_SECRET>
+  Content-Type: application/json
+
+  {"job_id": "8fc2f5af7581", "status": "succeeded"}
+  ```
+
+  The body never carries the result — fetch it with `GET /jobs/{job_id}` once notified, since a result
+  can exceed what some clients (e.g. a Lambda) can receive directly.
+- A failed callback delivery is retried with exponential backoff, up to `CALLBACK_MAX_RETRIES` times,
+  and never changes the job's own `status`. The job itself still finishes and stays available for
+  `JOB_TTL_S` either way, so a client that missed the callback can still poll for it.
 
 ### Getting the result
 
@@ -237,7 +270,7 @@ The response has the same shape as `result`.
 | 404 | Unknown job, or it expired |
 | 411 | No `Content-Length` header |
 | 413 | Too many photos or routes, a photo over `MAX_IMAGE_MB`, or a request over `MAX_REQUEST_MB` |
-| 422 | Invalid thresholds or query parameters |
+| 422 | Invalid thresholds or query parameters, or `callback_url`'s host isn't in `CALLBACK_ALLOWED_HOSTS` |
 | 429 | `MAX_QUEUED_JOBS` jobs are already queued or running. Retry after the `Retry-After` header. |
 | 503 | Redis is set in `REDIS_URL` but can't be reached |
 

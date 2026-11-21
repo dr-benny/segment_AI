@@ -20,6 +20,7 @@ from ..models import SegmentParams, schemas
 from ..repositories import JobStoreUnavailable
 from ..services import analysis_service, jobs
 from ..services.analysis_service import RouteInput
+from ..services.callback_service import DisallowedCallbackHost, validate_callback_url
 from ..services.jobs import JobQueueFull
 from .security import require_api_key
 
@@ -236,6 +237,9 @@ async def segment(
     spacing_m: float | None = Query(None, gt=0, description="ระยะสมมติต่อรูป (เมตร) สำหรับ route ที่ไม่มีพิกัด"),
     order: Literal["auto", "upload", "filename", "timestamp"] = Query("auto"),
     no_cache: bool = Query(False, description="true = ไม่ใช้ผล Gemini ที่ cache ไว้ (ยังเขียนผลใหม่ลง cache)"),
+    callback_url: str | None = Query(
+        None, description="ยิง POST กลับไปที่นี่เมื่อ job จบ (succeeded/failed) — host ต้องอยู่ใน CALLBACK_ALLOWED_HOSTS"
+    ),
 ) -> schemas.JobRef:
     params = _params(
         shade_delta_threshold=shade_delta_threshold,
@@ -243,6 +247,11 @@ async def segment(
         min_segment_m=min_segment_m,
         max_segment_m=max_segment_m,
     )
+    if callback_url is not None:
+        try:
+            validate_callback_url(callback_url)
+        except DisallowedCallbackHost as e:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(e)) from e
     _check_content_length(request)
     routes, job_warnings = await _read_routes(request)
 
@@ -260,7 +269,7 @@ async def segment(
         )
 
     try:
-        job = jobs.submit("segment", work)
+        job = jobs.submit("segment", work, callback_url=callback_url)
     except JobQueueFull as e:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(e), headers={"Retry-After": str(jobs.RETRY_AFTER_S)}

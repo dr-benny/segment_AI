@@ -69,5 +69,15 @@ class Config:
     # true = ปิดการตรวจ key (ใช้ตอน dev เท่านั้น) — ไม่ตั้ง API_KEYS และไม่ตั้งค่านี้ = server ไม่ยอมสตาร์ท
     auth_disabled: bool = _b("AUTH_DISABLED")
 
+    # ส่งไปใน header X-Callback-Secret ของ callback — client ใช้ค่านี้ตรวจว่า callback มาจากเราจริง
+    callback_secret: str = os.getenv("CALLBACK_SECRET", "")
+    # host ที่อนุญาตให้เป็นปลายทางของ callback_url (คั่นด้วย comma, ไม่มี scheme/port เช่น "api.example.com")
+    # ว่าง = ไม่รับ callback_url ใดๆ (กัน SSRF — ต้องเปิดทางเองทีละ host)
+    callback_allowed_hosts: tuple[str, ...] = _list("CALLBACK_ALLOWED_HOSTS")
+    # timeout ต่อครั้งที่ยิง callback (วินาที)
+    callback_timeout_s: float = _f("CALLBACK_TIMEOUT_S", 5)
+    # ยิง callback ไม่สำเร็จ ลองใหม่ได้กี่ครั้ง (ไม่รวมครั้งแรก) ด้วย backoff แบบ exponential
+    callback_max_retries: int = _i("CALLBACK_MAX_RETRIES", 3)
+
 
 CONFIG = Config()
